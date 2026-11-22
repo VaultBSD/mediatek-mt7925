@@ -17,7 +17,7 @@ The script stages a copy without editing `/usr/src` and prints the
 paths and hashes of `mt76_core.ko` and `if_mt7925.ko`. Both modules
 compiled, loaded together, and unloaded on GENERIC with no PCI
 device passed through. The chipset build includes `pci.c`, but
-its staged probe returns `EOPNOTSUPP` before enabling the device.
+its staged native probe returns `ENXIO` before enabling the device.
 Do not install these modules for normal use.
 
 ## FreeBSD RX DMA foundation
@@ -51,7 +51,8 @@ and explicitly run the integrated test from the directory containing them:
 sudo kldload "$PWD/mt76_core.ko"
 sudo kldload "$PWD/if_mt7925.ko"
 sudo sysctl debug.mt7925_rx_poll_test=1
-dmesg | grep -E 'MT7925 (integrated RX|DMA stop):'
+sudo sysctl debug.mt7925_dma_lifecycle_test=1
+dmesg | grep -E 'MT7925 (integrated RX|DMA stop|lifecycle):'
 sudo kldunload if_mt7925
 sudo kldunload mt76_core
 ```
@@ -60,9 +61,16 @@ The test drives the actual `mt76` RX processing and ring reset functions
 with RAM-backed descriptors and registers. It also checks the WFDMA
 stop path with simulated idle and stuck-busy registers. It does not
 run the NAPI scheduler or prove that a real PCI device stops DMA.
-The runtime reset caller ignores a failed DMA stop, and detach ignores
-the busy timeout before freeing resources. Leave PCI probe disabled
-until both paths handle timeouts safely.
+
+The lifecycle test injects a stuck DMA engine after software has
+paused. Runtime reset keeps traffic paused and rejects low-power
+DMA restart. Native FreeBSD detach returns `ETIMEDOUT` before calling
+LinuxKPI teardown, including on retry. The native success path also
+disables bus mastering and waits for PCIe pending transactions before
+teardown. The fixture does not test that PCIe drain on hardware,
+successful detach, or a late attach failure after DMA is enabled.
+Keep probe disabled until attach failure cleanup and hardware test
+safety have been checked.
 
 After the build and RX ownership checks pass, the hardware test must
 verify probe and firmware startup, scanning, association, two-way
