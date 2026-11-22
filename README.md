@@ -112,9 +112,21 @@ CC=clang sh tests/check.sh
 The same engine is compiled into the kernel module and host tests. Tests
 exercise framing, all USB transfer failures and short transfers, malformed
 events, invalid firmware, retry limits and the bundled real firmware image.
-Recorded coverage is 100% of engine lines and 98.28% of branches. It excludes
-`ng_ubt_mtk.c`, inherited kernel code and firmware binary data. ASan, UBSan
+Recorded coverage is 100% of engine lines and 98.28% of branches. ASan, UBSan
 and LeakSanitizer pass on Linux. FreeBSD's userspace runtime lacks LSan.
+
+On FreeBSD 15.1 with matching kernel sources, also run:
+
+```sh
+sh tests/check-adapter.sh
+```
+
+This tests the actual `ng_ubt_mtk.c` adapter with mocked kernel services.
+It exercises probe filters, USB completion and error handling, attachment
+cleanup, and shutdown under ASan and UBSan. Coverage is 100% of adapter
+lines and branches. Together the two unit suites cover all of the MediaTek
+driver's C lines; inherited FreeBSD USB Bluetooth code and firmware binary
+data are not part of that measurement.
 
 The engine allocates no memory. Its benchmark uses simulated USB and measures
 only CPU cost; it does not measure physical USB download speed or Bluetooth
