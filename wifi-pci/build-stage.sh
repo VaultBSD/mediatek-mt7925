@@ -12,6 +12,7 @@ patch -d "$work" -p0 -F0 < "$here/mt7925-init-work.patch"
 patch -d "$work" -p1 -F0 < "$here/mt7925-rx-stage.patch"
 common="$work/sys/contrib/dev/mediatek/mt76"
 cp "$here/rx_dma.h" "$common/"
+cp "$here/tests/rx_poll_test.inc" "$common/"
 export MAKEOBJDIRPREFIX="$work/obj"
 
 for target in core mt7925; do

@@ -43,9 +43,26 @@ sudo dmesg | grep -E 'mt7925 RX (DMA|ring):'
 The [staged integration](mt7925-rx-stage.patch) uses this helper
 for the non-offloaded MT7925 PCIe RX rings, copies completed payloads
 into regular SKBs, and moves reset reclaim/refill before DMA restart.
-The fixture exercises ring ownership, not the `mt76` poller, live
-descriptor writes, or PCI teardown. Verify the integrated descriptor
-path and DMA quiescence on reset and detach before allowing probe.
+
+On a matching FreeBSD test guest, load the two staged modules in order
+and explicitly run the integrated test from the directory containing them:
+
+```sh
+sudo kldload "$PWD/mt76_core.ko"
+sudo kldload "$PWD/if_mt7925.ko"
+sudo sysctl debug.mt7925_rx_poll_test=1
+dmesg | grep -E 'MT7925 (integrated RX|DMA stop):'
+sudo kldunload if_mt7925
+sudo kldunload mt76_core
+```
+
+The test drives the actual `mt76` RX processing and ring reset functions
+with RAM-backed descriptors and registers. It also checks the WFDMA
+stop path with simulated idle and stuck-busy registers. It does not
+run the NAPI scheduler or prove that a real PCI device stops DMA.
+The runtime reset caller ignores a failed DMA stop, and detach ignores
+the busy timeout before freeing resources. Leave PCI probe disabled
+until both paths handle timeouts safely.
 
 After the build and RX ownership checks pass, the hardware test must
 verify probe and firmware startup, scanning, association, two-way

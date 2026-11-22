@@ -1,6 +1,6 @@
 diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/mt76/dma.c
 --- orig/sys/contrib/dev/mediatek/mt76/dma.c	2026-06-12 18:23:43.000000000 +0200
-+++ work/sys/contrib/dev/mediatek/mt76/dma.c	2026-11-22 22:57:46.702263443 +0100
++++ work/sys/contrib/dev/mediatek/mt76/dma.c	2026-11-22 23:01:48.665129037 +0100
 @@ -10,6 +10,10 @@
  #endif
  #include "mt76.h"
@@ -220,6 +220,17 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/
  	if ((q->flags & MT_QFLAG_WED_RRO_EN) ||
  	    (IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) &&
  	     mt76_queue_is_wed_tx_free(q))) {
+@@ -1086,6 +1237,10 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_dma_rx_poll);
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++#include "rx_poll_test.inc"
++#endif
++
+ static void
+ mt76_dma_rx_queue_init(struct mt76_dev *dev, enum mt76_rxq_id qid,
+ 		       int (*poll)(struct napi_struct *napi, int budget))
 diff -ru orig/sys/contrib/dev/mediatek/mt76/mt76.h work/sys/contrib/dev/mediatek/mt76/mt76.h
 --- orig/sys/contrib/dev/mediatek/mt76/mt76.h	2026-06-12 18:23:43.000000000 +0200
 +++ work/sys/contrib/dev/mediatek/mt76/mt76.h	2026-11-22 22:56:29.945037171 +0100
