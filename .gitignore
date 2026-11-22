@@ -1,0 +1,11 @@
+*.o
+*.ko
+*.kld
+*.debug
+*.full
+*.depend*
+*_if.h
+opt_*.h
+export_syms
+firmware/mt7925_bt_fw.c
+.test/

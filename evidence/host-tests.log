@@ -1,0 +1,7 @@
+Mock USB protocol CPU: 0.096 ms/image (448367 bytes, 1792 blocks)
+PASS: validation, framing, retry bounds, every transfer failure and short transfer
+Filename                                                             Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+/home/vasyl/Dev/skynet/freebsd/mediatek/mediatek-mt7925/mt7925.c         199                 0   100.00%           8                 0   100.00%         157                 0   100.00%         116                 2    98.28%
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+TOTAL                                                                    199                 0   100.00%           8                 0   100.00%         157                 0   100.00%         116                 2    98.28%
