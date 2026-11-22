@@ -15,6 +15,8 @@ Bluetooth Classic L2CAP packets in both directions. All 600 exchanges
 completed successfully. The tracked USB, firmware, Netgraph and mbuf
 allocations returned to their baseline counts after the exchange. Warm reset
 recovery, suspend and resume, pairing and audio still need validation.
+The 1 MiB native L2CAP stream test measured 0.574 Mb/s transmitting from
+MediaTek and 0.565 Mb/s receiving from Mercusys in QEMU.
 
 ## Build
 
@@ -27,20 +29,23 @@ freebsd-version -kru
 pkg query '%n %v' FreeBSD-kernel-generic FreeBSD-src-sys
 ```
 
-Reboot after kernel upgrades and check the versions match. For a traditional
-installation, install that release's `src` distribution into `/usr/src`.
-The compiler and build tools are included in FreeBSD.
+The running FreeBSD 15.1 kernel and the `FreeBSD-src-sys` package must match,
+including the patch level. Reboot after kernel upgrades. For a traditional
+installation, extract the matching 15.1 source distribution so
+`/usr/src/sys/conf/kern.opts.mk` exists.
 
 In this repository:
 
 ```sh
-make -j4
-make -C firmware
+make -j4 SYSDIR=/usr/src/sys
+make -C firmware SYSDIR=/usr/src/sys
 ```
 
 Outputs: `ng_ubt_mtk.ko` and `firmware/mt7925_bt_fw.ko`. Rebuild for each
 kernel update. When building for KASAN or KMSAN, pass the matching
 `KERNBUILDDIR=/usr/obj/usr/src/amd64.amd64/sys/YOUR_KERNEL` to both commands.
+Use the absolute path to the matching FreeBSD 15.1 `sys` tree for `SYSDIR`
+if your sources are installed elsewhere.
 
 ## Install and try the device
 
