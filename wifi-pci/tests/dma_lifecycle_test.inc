@@ -31,11 +31,18 @@ mt7925_lifecycle_rmw(struct mt76_dev *mdev, u32 reg, u32 mask, u32 val)
 	return val;
 }
 
+static void
+mt7925_lifecycle_write(struct mt76_dev *mdev, u32 reg, u32 val)
+{
+	mt7925_lifecycle_rmw(mdev, reg, ~0U, val);
+}
+
 static int
 mt7925_lifecycle_test_run(SYSCTL_HANDLER_ARGS)
 {
 	static const struct mt76_bus_ops ops = {
 		.rr = mt7925_lifecycle_read, .rmw = mt7925_lifecycle_rmw,
+		.wr = mt7925_lifecycle_write,
 	};
 	const u32 busy = MT_WFDMA0_GLO_CFG_RX_DMA_BUSY;
 	const u32 enabled = MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN;
@@ -61,8 +68,20 @@ mt7925_lifecycle_test_run(SYSCTL_HANDLER_ARGS)
 	test->dev.dma_paused = true;
 	set_bit(MT76_RESET, &mdev->phy.state);
 	set_bit(MT76_MCU_RESET, &mdev->phy.state);
-	test->cfg = busy | enabled;
 	error = EIO;
+	test->cfg = enabled;
+	if (mt7925e_abort_init(&test->dev) != 0 || test->cfg != 0 ||
+	    !test->dev.hw_full_reset || !test->dev.dma_paused ||
+	    pci_get_drvdata(&test->pci) != mdev)
+		goto done;
+	test->cfg = busy | enabled;
+	if (mt7925e_abort_init(&test->dev) != -ETIMEDOUT || test->cfg != busy ||
+	    !test->dev.hw_full_reset || !test->dev.dma_paused ||
+	    pci_get_drvdata(&test->pci) != mdev)
+		goto done;
+	printf("MT7925 lifecycle: PASS: late init failure holds resources with idle and stuck DMA\n");
+
+	test->cfg = busy | enabled;
 	if (mt7925e_mac_reset(&test->dev) != -ETIMEDOUT ||
 	    test->cfg != busy || !test->dev.dma_paused ||
 	    !test_bit(MT76_RESET, &mdev->phy.state) ||

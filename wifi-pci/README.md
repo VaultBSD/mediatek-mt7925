@@ -67,10 +67,16 @@ paused. Runtime reset keeps traffic paused and rejects low-power
 DMA restart. Native FreeBSD detach returns `ETIMEDOUT` before calling
 LinuxKPI teardown, including on retry. The native success path also
 disables bus mastering and waits for PCIe pending transactions before
-teardown. The fixture does not test that PCIe drain on hardware,
-successful detach, or a late attach failure after DMA is enabled.
-Keep probe disabled until attach failure cleanup and hardware test
-safety have been checked.
+teardown.
+
+Probe performs fallible setup with PCI bus mastering disabled and
+releases allocated descriptor rings before freeing driver state on an
+early error. Once DMA is enabled, a later firmware or registration
+failure leaves the device offline and retains DMA resources until
+checked detach. The fixture exercises this failure handler with idle
+and stuck DMA after software is paused. It does not exercise native
+attach, real PCIe drain, or successful detach. Probe remains disabled
+pending safe hardware validation.
 
 After the build and RX ownership checks pass, the hardware test must
 verify probe and firmware startup, scanning, association, two-way

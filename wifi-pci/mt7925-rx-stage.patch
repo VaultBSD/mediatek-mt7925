@@ -1,6 +1,6 @@
 diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/mt76/dma.c
 --- orig/sys/contrib/dev/mediatek/mt76/dma.c	2026-06-12 18:23:43.000000000 +0200
-+++ work/sys/contrib/dev/mediatek/mt76/dma.c	2026-11-22 23:01:48.665129037 +0100
++++ work/sys/contrib/dev/mediatek/mt76/dma.c	2026-11-22 23:15:15.755076093 +0100
 @@ -10,6 +10,10 @@
  #endif
  #include "mt76.h"
@@ -46,7 +46,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/
  			break;
  		}
  		frames++;
-@@ -797,6 +817,45 @@
+@@ -797,6 +817,70 @@
  	return frames;
  }
  
@@ -87,14 +87,57 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/
 +	q->native_rx = ring;
 +	return 0;
 +}
++
++static void
++mt76_dma_free_desc(struct mt76_dev *dev, struct mt76_queue *q)
++{
++	if (q && q->desc) {
++		dmam_free_coherent(dev->dma_dev, q->ndesc * sizeof(*q->desc),
++				   q->desc, q->desc_dma);
++		q->desc = NULL;
++		q->ndesc = 0;
++	}
++}
++
++void
++mt76_dma_free_descs(struct mt76_dev *dev)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(dev->phy.q_tx); i++)
++		mt76_dma_free_desc(dev, dev->phy.q_tx[i]);
++	for (i = 0; i < ARRAY_SIZE(dev->q_mcu); i++)
++		mt76_dma_free_desc(dev, dev->q_mcu[i]);
++	mt76_for_each_q_rx(dev, i)
++		mt76_dma_free_desc(dev, &dev->q_rx[i]);
++}
++EXPORT_SYMBOL_GPL(mt76_dma_free_descs);
 +#endif
 +
  static int
  mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
  		     int idx, int n_desc, int bufsize,
-@@ -837,7 +896,11 @@
- 	if (!q->entry)
- 		return -ENOMEM;
+@@ -817,6 +901,10 @@
+ 	q->hw_idx = idx;
+ 	q->dev = dev;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	if (q->flags)
++		return -EOPNOTSUPP;
++#endif
+ 	if (mt76_queue_is_wed_rro_ind(q))
+ 		size = sizeof(struct mt76_wed_rro_desc);
+ 	else if (mt76_queue_is_npu_tx(q))
+@@ -834,17 +922,23 @@
+ 	mt76_dma_queue_magic_cnt_init(dev, q);
+ 	size = q->ndesc * sizeof(*q->entry);
+ 	q->entry = devm_kzalloc(dev->dev, size, GFP_KERNEL);
+-	if (!q->entry)
+-		return -ENOMEM;
++	if (!q->entry) {
++		ret = -ENOMEM;
++		goto err_desc;
++	}
  
 +#ifdef MT7925_FREEBSD_RX_STAGE
 +	ret = mt76_queue_is_rx(dev, q) ? mt76_native_rx_alloc(dev, q) : 0;
@@ -102,9 +145,31 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/
  	ret = mt76_create_page_pool(dev, q);
 +#endif
  	if (ret)
- 		return ret;
+-		return ret;
++		goto err_desc;
  
-@@ -869,6 +932,18 @@
+ 	mt76_npu_queue_setup(dev, q);
+ 	ret = mt76_wed_dma_setup(dev, q, false);
+ 	if (ret)
+-		return ret;
++		goto err_desc;
+ 
+ 	if (mtk_wed_device_active(&dev->mmio.wed)) {
+ 		if ((mtk_wed_get_rx_capa(&dev->mmio.wed) && mt76_queue_is_wed_rro(q)) ||
+@@ -858,6 +952,12 @@
+ 	mt76_dma_queue_reset(dev, q, !mt76_queue_is_emi(q));
+ 
+ 	return 0;
++
++err_desc:
++#ifdef MT7925_FREEBSD_RX_STAGE
++	mt76_dma_free_desc(dev, q);
++#endif
++	return ret;
+ }
+ 
+ static void
+@@ -869,6 +969,18 @@
  	if (!q->ndesc)
  		return;
  
@@ -123,7 +188,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/
  	if (mt76_queue_is_npu(q)) {
  		mt76_npu_queue_cleanup(dev, q);
  		return;
-@@ -903,6 +978,14 @@
+@@ -903,6 +1015,14 @@
  	if (!q->ndesc)
  		return;
  
@@ -138,7 +203,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/
  	if (!mt76_queue_is_wed_rro_ind(q) &&
  	    !mt76_queue_is_wed_rro_rxdmad_c(q) && !mt76_queue_is_npu(q)) {
  		int i;
-@@ -961,6 +1044,70 @@
+@@ -961,6 +1081,70 @@
  		dev_kfree_skb(skb);
  }
  
@@ -209,7 +274,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/
  static int
  mt76_dma_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
  {
-@@ -971,6 +1118,10 @@
+@@ -971,6 +1155,10 @@
  	bool allow_direct = !mt76_queue_is_wed_rx(q);
  	bool more;
  
@@ -220,7 +285,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/
  	if ((q->flags & MT_QFLAG_WED_RRO_EN) ||
  	    (IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) &&
  	     mt76_queue_is_wed_tx_free(q))) {
-@@ -1086,6 +1237,10 @@
+@@ -1086,6 +1274,10 @@
  }
  EXPORT_SYMBOL_GPL(mt76_dma_rx_poll);
  
@@ -233,7 +298,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/
  		       int (*poll)(struct napi_struct *napi, int budget))
 diff -ru orig/sys/contrib/dev/mediatek/mt76/mt76.h work/sys/contrib/dev/mediatek/mt76/mt76.h
 --- orig/sys/contrib/dev/mediatek/mt76/mt76.h	2026-06-12 18:23:43.000000000 +0200
-+++ work/sys/contrib/dev/mediatek/mt76/mt76.h	2026-11-22 22:56:29.945037171 +0100
++++ work/sys/contrib/dev/mediatek/mt76/mt76.h	2026-11-22 23:15:15.755076093 +0100
 @@ -24,6 +24,9 @@
  #endif
  #include <net/mac80211.h>
@@ -255,7 +320,17 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt76.h work/sys/contrib/dev/mediatek
  };
  
  struct mt76_mcu_ops {
-@@ -2024,6 +2031,7 @@
+@@ -2016,6 +2023,9 @@
+ int mt76_rx_token_consume(struct mt76_dev *dev, void *ptr,
+ 			  struct mt76_txwi_cache *r, dma_addr_t phys);
+ int mt76_create_page_pool(struct mt76_dev *dev, struct mt76_queue *q);
++#ifdef MT7925_FREEBSD_RX_STAGE
++void mt76_dma_free_descs(struct mt76_dev *dev);
++#endif
+ static inline void mt76_put_page_pool_buf(void *buf, bool allow_direct)
+ {
+ 	struct page *page = virt_to_head_page(buf);
+@@ -2024,6 +2034,7 @@
  				allow_direct);
  }
  
@@ -263,7 +338,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt76.h work/sys/contrib/dev/mediatek
  static inline void *
  mt76_get_page_pool_buf(struct mt76_queue *q, u32 *offset, u32 size)
  {
-@@ -2040,6 +2048,7 @@
+@@ -2040,6 +2051,7 @@
  	return (void *)((uintptr_t)page_address(page) + *offset);
  #endif
  }
@@ -271,6 +346,115 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt76.h work/sys/contrib/dev/mediatek
  
  static inline void mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked)
  {
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/init.c work/sys/contrib/dev/mediatek/mt76/mt7925/init.c
+--- orig/sys/contrib/dev/mediatek/mt76/mt7925/init.c	2026-11-22 23:14:46.756609040 +0100
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/init.c	2026-11-22 23:14:46.756609040 +0100
+@@ -132,6 +132,15 @@
+ 		if (!ret)
+ 			break;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++		if (mt76_is_mmio(&dev->mt76)) {
++			int error = mt792x_init_reset(dev);
++
++			if (error)
++				return error;
++			continue;
++		}
++#endif
+ 		mt792x_init_reset(dev);
+ 	}
+ 
+@@ -151,7 +160,7 @@
+ 
+ 	ret = mt7925_init_hardware(dev);
+ 	if (ret)
+-		return;
++		goto failed;
+ 
+ 	mt76_set_stream_caps(&dev->mphy, true);
+ 	mt7925_set_stream_he_eht_caps(&dev->phy);
+@@ -160,21 +169,21 @@
+ 	ret = mt7925_init_mlo_caps(&dev->phy);
+ 	if (ret) {
+ 		dev_err(dev->mt76.dev, "MLO init failed\n");
+-		return;
++		goto failed;
+ 	}
+ 
+ 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
+ 				   ARRAY_SIZE(mt76_rates));
+ 	if (ret) {
+ 		dev_err(dev->mt76.dev, "register device failed\n");
+-		return;
++		goto failed;
+ 	}
+ 
+ #if !defined(__FreeBSD__) || defined(CONFIG_MT7925_DEBUGFS)
+ 	ret = mt7925_init_debugfs(dev);
+ 	if (ret) {
+ 		dev_err(dev->mt76.dev, "register debugfs failed\n");
+-		return;
++		goto failed;
+ 	}
+ #endif
+ 
+@@ -182,23 +191,36 @@
+ 	ret = mt7925_thermal_init(&dev->phy);
+ 	if (ret) {
+ 		dev_err(dev->mt76.dev, "thermal init failed\n");
+-		return;
++		goto failed;
+ 	}
+ #endif
+ 
+ 	ret = mt7925_mcu_set_thermal_protect(dev);
+ 	if (ret) {
+ 		dev_err(dev->mt76.dev, "thermal protection enable failed\n");
+-		return;
++		goto failed;
+ 	}
+ 
+ 	/* we support chip reset now */
+ 	dev->hw_init_done = true;
+ 
+ 	mt7925_mcu_set_deep_sleep(dev, dev->pm.ds_enable);
++	return;
++
++failed:
++#ifdef MT7925_FREEBSD_RX_STAGE
++	if (mt76_is_mmio(&dev->mt76)) {
++		int error = mt7925e_abort_init(dev);
++
++		dev_err(dev->mt76.dev,
++			"initialization failed (%d), DMA stop %d; device offline until detach\n",
++			ret, error);
++	}
++#endif
++	return;
+ }
+ 
+-int mt7925_register_device(struct mt792x_dev *dev)
++int mt7925_prepare_device(struct mt792x_dev *dev)
+ {
+ 	struct ieee80211_hw *hw = mt76_hw(dev);
+ 	int ret;
+@@ -280,6 +302,15 @@
+ 	dev->mphy.hw->wiphy->available_antennas_rx = dev->mphy.chainmask;
+ 	dev->mphy.hw->wiphy->available_antennas_tx = dev->mphy.chainmask;
+ 
++	return 0;
++}
++
++int mt7925_register_device(struct mt792x_dev *dev)
++{
++	int ret = mt7925_prepare_device(dev);
++
++	if (ret)
++		return ret;
+ 	schedule_work(&dev->init_work);
+ 
+ 	return 0;
 diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/mac.c work/sys/contrib/dev/mediatek/mt76/mt7925/mac.c
 --- orig/sys/contrib/dev/mediatek/mt76/mt7925/mac.c	2026-06-12 18:23:43.000000000 +0200
 +++ work/sys/contrib/dev/mediatek/mt76/mt7925/mac.c	2026-11-22 23:08:17.332338376 +0100
@@ -288,20 +472,29 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/mac.c work/sys/contrib/dev/me
  	ieee80211_wake_queues(hw);
 diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/mt7925.h work/sys/contrib/dev/mediatek/mt76/mt7925/mt7925.h
 --- orig/sys/contrib/dev/mediatek/mt76/mt7925/mt7925.h	2026-06-12 18:23:43.000000000 +0200
-+++ work/sys/contrib/dev/mediatek/mt76/mt7925/mt7925.h	2026-11-22 23:08:17.332338376 +0100
-@@ -316,6 +316,9 @@
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/mt7925.h	2026-11-22 23:14:46.756609040 +0100
+@@ -243,6 +243,7 @@
+ 
+ int __mt7925_start(struct mt792x_phy *phy);
+ int mt7925_register_device(struct mt792x_dev *dev);
++int mt7925_prepare_device(struct mt792x_dev *dev);
+ void mt7925_unregister_device(struct mt792x_dev *dev);
+ int mt7925_run_firmware(struct mt792x_dev *dev);
+ int mt7925_mcu_set_bss_pm(struct mt792x_dev *dev,
+@@ -316,6 +317,10 @@
  			      struct sk_buff *skb, int seq);
  
  int mt7925e_mac_reset(struct mt792x_dev *dev);
 +#ifdef MT7925_FREEBSD_RX_STAGE
 +int mt7925e_dma_pause(struct mt792x_dev *dev);
++int mt7925e_abort_init(struct mt792x_dev *dev);
 +#endif
  int mt7925e_mcu_init(struct mt792x_dev *dev);
  void mt7925_mac_add_txs(struct mt792x_dev *dev, void *data);
  void mt7925_set_runtime_pm(struct mt792x_dev *dev);
 diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/mediatek/mt76/mt7925/pci.c
 --- orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c	2026-06-12 18:23:43.000000000 +0200
-+++ work/sys/contrib/dev/mediatek/mt76/mt7925/pci.c	2026-11-22 23:08:54.172930281 +0100
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/pci.c	2026-11-22 23:15:46.679574167 +0100
 @@ -34,13 +34,21 @@
  
  static void mt7925e_unregister_device(struct mt792x_dev *dev)
@@ -332,7 +525,92 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  }
  
  static void mt7925_reg_remap_restore(struct mt792x_dev *dev)
-@@ -438,9 +447,16 @@
+@@ -267,7 +276,11 @@
+ 			  mt792x_poll_tx);
+ 	napi_enable(&dev->mt76.tx_napi);
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	return 0;
++#else
+ 	return mt792x_dma_enable(dev);
++#endif
+ }
+ 
+ static int mt7925_pci_probe(struct pci_dev *pdev,
+@@ -322,6 +335,11 @@
+ 	if (ret)
+ 		return ret;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	pci_clear_master(pdev);
++	if (!pcie_wait_for_pending_transactions(pdev->dev.bsddev, 100))
++		return -ETIMEDOUT;
++#endif
+ 	ret = pcim_iomap_regions(pdev, BIT(0), pci_name(pdev));
+ 	if (ret)
+ 		return ret;
+@@ -331,7 +349,9 @@
+ 		cmd |= PCI_COMMAND_MEMORY;
+ 		pci_write_config_word(pdev, PCI_COMMAND, cmd);
+ 	}
++#ifndef MT7925_FREEBSD_RX_STAGE
+ 	pci_set_master(pdev);
++#endif
+ 
+ 	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_ALL_TYPES);
+ 	if (ret < 0)
+@@ -404,9 +424,16 @@
+ 	if (ret)
+ 		goto err_free_dev;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	ret = mt7925_prepare_device(dev);
++	if (ret)
++		goto err_free_dev;
++#endif
+ 	mt76_wr(dev, irq_map.host_irq_enable, 0);
+ 
++#ifndef MT7925_FREEBSD_RX_STAGE
+ 	mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0xff);
++#endif
+ 
+ 	ret = devm_request_irq(mdev->dev, pdev->irq, mt792x_irq_handler,
+ 			       IRQF_SHARED, KBUILD_MODNAME, dev);
+@@ -417,14 +444,33 @@
+ 	if (ret)
+ 		goto err_free_irq;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	/* Never return an attach error after granting the device DMA access. */
++	pci_set_master(pdev);
++	ret = mt792x_dma_enable(dev);
++	if (!ret) {
++		mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0xff);
++		schedule_work(&dev->init_work);
++	} else {
++		int error = mt7925e_abort_init(dev);
++
++		dev_err(mdev->dev,
++			"DMA enable failed (%d), DMA stop %d; device offline until detach\n",
++			ret, error);
++	}
++#else
+ 	ret = mt7925_register_device(dev);
+ 	if (ret)
+ 		goto err_free_irq;
++#endif
+ 
+ 	return 0;
+ 
+ err_free_irq:
+ 	devm_free_irq(&pdev->dev, pdev->irq, dev);
++#ifdef MT7925_FREEBSD_RX_STAGE
++	mt76_dma_free_descs(mdev);
++#endif
+ err_free_dev:
+ 	mt76_free_device(&dev->mt76);
+ err_free_pci_vec:
+@@ -438,9 +484,17 @@
  	struct mt76_dev *mdev = pci_get_drvdata(pdev);
  	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
  
@@ -341,6 +619,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
 +	tasklet_enable(&mdev->irq_tasklet);
 +	tasklet_kill(&mdev->irq_tasklet);
 +	mt7925e_unregister_device(dev);
++	mt76_dma_free_descs(mdev);
 +#else
  	mt7925e_unregister_device(dev);
  	set_bit(MT76_REMOVED, &mdev->phy.state);
@@ -349,7 +628,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  	mt76_free_device(&dev->mt76);
  	pci_free_irq_vectors(pdev);
  }
-@@ -607,10 +623,12 @@
+@@ -607,10 +661,12 @@
  #endif
  }
  
@@ -362,7 +641,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  
  static int mt7925_pci_resume(struct device *device)
  {
-@@ -636,11 +654,108 @@
+@@ -636,11 +692,108 @@
  	.id_table	= mt7925_pci_device_table,
  	.probe		= mt7925_pci_probe,
  	.remove		= mt7925_pci_remove,
@@ -473,8 +752,8 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  MODULE_FIRMWARE(MT7925_FIRMWARE_WM);
 diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci_mac.c work/sys/contrib/dev/mediatek/mt76/mt7925/pci_mac.c
 --- orig/sys/contrib/dev/mediatek/mt76/mt7925/pci_mac.c	2026-06-12 18:23:43.000000000 +0200
-+++ work/sys/contrib/dev/mediatek/mt76/mt7925/pci_mac.c	2026-11-22 23:09:41.811697557 +0100
-@@ -67,11 +67,47 @@
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/pci_mac.c	2026-11-22 23:15:46.679574167 +0100
+@@ -67,11 +67,61 @@
  	idr_destroy(&dev->mt76.token);
  }
  
@@ -484,10 +763,8 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci_mac.c work/sys/contrib/de
 +{
 +	int i, error;
 +
++	error = __mt792xe_mcu_drv_pmctrl(dev);
 +	if (!READ_ONCE(dev->dma_paused)) {
-+		error = __mt792xe_mcu_drv_pmctrl(dev);
-+		if (error)
-+			return error;
 +		WRITE_ONCE(dev->dma_paused, true);
 +		set_bit(MT76_RESET, &dev->mphy.state);
 +		set_bit(MT76_MCU_RESET, &dev->mphy.state);
@@ -500,7 +777,23 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci_mac.c work/sys/contrib/de
 +		napi_disable(&dev->mt76.tx_napi);
 +		mt76_wr(dev, dev->irq_map->host_irq_enable, 0);
 +	}
++	if (error)
++		return error;
 +	return mt792x_dma_disable(dev, false);
++}
++
++int
++mt7925e_abort_init(struct mt792x_dev *dev)
++{
++	int error;
++
++	dev->hw_full_reset = true;
++	if (test_bit(MT76_STATE_REGISTERED, &dev->mphy.state))
++		ieee80211_stop_queues(dev->mt76.hw);
++	mutex_lock(&dev->mt76.mutex);
++	error = mt7925e_dma_pause(dev);
++	mutex_unlock(&dev->mt76.mutex);
++	return error;
 +}
 +#endif
 +
@@ -522,7 +815,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci_mac.c work/sys/contrib/de
  	mt792xe_mcu_drv_pmctrl(dev);
  
  	mt76_connac_free_pending_tx_skbs(&dev->pm, NULL);
-@@ -95,16 +131,27 @@
+@@ -95,16 +145,27 @@
  		napi_disable(&dev->mt76.napi[MT_RXQ_MCU_WA]);
  	if (irq_map->tx.all_complete_mask)
  		napi_disable(&dev->mt76.tx_napi);
