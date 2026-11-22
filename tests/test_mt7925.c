@@ -17,7 +17,7 @@
 struct fake {
     unsigned calls, fail_at, short_at, queries, blocks, sleeps;
     unsigned busy, empty, empty_forever, data_busy, already;
-    int event_byte, event_value, event_size, long_func, invalid;
+    int event_byte, event_value, event_size, func_size, invalid;
     uint32_t chip, version;
     uint8_t op, flag;
 };
@@ -83,7 +83,7 @@ static int ctrl(void *ctx, uint8_t type, uint8_t request, uint16_t value,
             if (f->empty) f->empty--;
             *actual = 0;
         } else {
-            *actual = f->op == 6 && f->long_func ? 9 : 7;
+            *actual = f->op == 6 && f->func_size ? f->func_size : 7;
             data[0] = 0xe4; data[1] = *actual - 2;
             data[2] = 2; data[3] = f->op; data[4] = *actual - 6;
             if (f->op == 1 && f->flag == 0) {
@@ -154,7 +154,7 @@ static int test_cases(void)
     f = fresh(); f.version = 1; assert(run(&f, fw, sizeof(fw)) == ENODEV);
     f = fresh(); f.already = 1;
     assert(run(&f, fw, sizeof(fw)) == 0 && f.blocks == 0);
-    f = fresh(); f.busy = 2; f.empty = 1; f.long_func = 1;
+    f = fresh(); f.busy = 2; f.empty = 1; f.func_size = 9;
     assert(run(&f, fw, sizeof(fw)) == 0 && f.sleeps == 4);
     f = fresh(); f.busy = 20; assert(run(&f, fw, sizeof(fw)) == EBUSY);
     f = fresh(); f.empty_forever = 1;
@@ -169,13 +169,16 @@ static int test_cases(void)
         f = fresh(); f.event_size = i;
         assert(run(&f, fw, sizeof(fw)) != 0);
     }
-    for (j = 0; j < 4; j++) {
+    for (j = 0; j < 6; j++) {
         struct mt7925_io io;
-        f = fresh(); f.long_func = j == 1 || j == 2;
+        f = fresh();
+        if (j == 1 || j == 2 || j == 4) f.func_size = 9;
         if (j == 2) { f.event_byte = 8; f.event_value = 0; }
         if (j == 3) { f.event_byte = 6; f.event_value = 1; }
+        if (j == 4) { f.event_byte = 7; f.event_value = 0; }
+        if (j == 5) f.func_size = 8;
         io = (struct mt7925_io){&f, ctrl, nap};
-        assert((mt7925_power_off(&io) == 0) == (j < 2));
+        assert(mt7925_power_off(&io) == (j < 2 ? 0 : EIO));
     }
 #undef assert
     return 0;
