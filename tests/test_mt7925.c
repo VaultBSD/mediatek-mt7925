@@ -1,16 +1,23 @@
 /* SPDX-License-Identifier: ISC */
 #include "mt7925.h"
-#include <assert.h>
+#ifdef _KERNEL
+#include <sys/param.h>
+#include <sys/errno.h>
+#include <sys/priv.h>
+#include <sys/sysctl.h>
+#include <sys/systm.h>
+#else
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#endif
 
 struct fake {
     unsigned calls, fail_at, short_at, queries, blocks, sleeps;
     unsigned busy, empty, empty_forever, data_busy, already;
-    int event_byte, event_value, event_size, long_func;
+    int event_byte, event_value, event_size, long_func, invalid;
     uint32_t chip, version;
     uint8_t op, flag;
 };
@@ -36,6 +43,7 @@ static int ctrl(void *ctx, uint8_t type, uint8_t request, uint16_t value,
     f->calls++;
     if (f->calls == f->fail_at)
         return EIO;
+#define assert(expr) do { if (!(expr)) { f->invalid = 1; return EINVAL; } } while (0)
     *actual = length;
     if (type == 0xc0 && request == 0x63) {
         assert(length == 4);
@@ -90,13 +98,15 @@ static int ctrl(void *ctx, uint8_t type, uint8_t request, uint16_t value,
         }
     }
     if (f->calls == f->short_at) (*actual)--;
+#undef assert
     return 0;
 }
 
 static void nap(void *ctx, unsigned ms)
 {
     struct fake *f = ctx;
-    assert(ms == 20 || ms == 100 || ms == 110);
+    if (ms != 20 && ms != 100 && ms != 110)
+        f->invalid = 1;
     f->sleeps++;
 }
 
@@ -106,15 +116,16 @@ static int run(struct fake *f, const uint8_t *fw, size_t size)
     return mt7925_setup(&io, fw, size);
 }
 
-int main(int argc, char **argv)
+static int test_cases(void)
 {
     uint8_t fw[889] = {0}, bad[sizeof(fw)];
-    struct fake f;
+    struct fake f = {0};
     unsigned calls, i, j;
     put32(fw + 44, 3);
     put32(fw + 100, 288); put32(fw + 112, 600);
     put32(fw + 228, 888); put32(fw + 240, 1);
     memset(fw + 288, 0xa5, 601);
+#define assert(expr) do { if (!(expr) || f.invalid) return __LINE__; } while (0)
     assert(mt7925_validate(NULL, 100) == EINVAL);
     assert(mt7925_validate(fw, 4u * 1024 * 1024 + 1) == EINVAL);
     for (i = 0; i < sizeof(fw); i++)
@@ -166,7 +177,37 @@ int main(int argc, char **argv)
         io = (struct mt7925_io){&f, ctrl, nap};
         assert((mt7925_power_off(&io) == 0) == (j < 2));
     }
+#undef assert
+    return 0;
+}
+
+#ifdef _KERNEL
+static int
+mt7925_coverage_test(SYSCTL_HANDLER_ARGS)
+{
+    int error = priv_check(req->td, PRIV_DRIVER);
+    int line;
+
+    if (error != 0)
+        return error;
+    line = test_cases();
+    return SYSCTL_OUT(req, &line, sizeof(line));
+}
+SYSCTL_PROC(_debug, OID_AUTO, usb_coverage_mtk_test,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    mt7925_coverage_test, "I", "Run mock USB protocol tests; zero means pass");
+#else
+#include <assert.h>
+
+int main(int argc, char **argv)
+{
+    int line = test_cases();
+    if (line) {
+        fprintf(stderr, "Protocol test failed at line %d\n", line);
+        return 1;
+    }
     if (argc == 2) {
+        struct fake f;
         FILE *fp = fopen(argv[1], "rb");
         uint8_t *image;
         long length;
@@ -177,8 +218,8 @@ int main(int argc, char **argv)
         assert(fread(image, 1, (size_t)length, fp) == (size_t)length);
         assert(fclose(fp) == 0 && mt7925_validate(image, length) == 0);
         begin = clock();
-        for (i = 0; i < 100; i++) {
-            f = fresh(); assert(run(&f, image, length) == 0);
+        for (unsigned i = 0; i < 100; i++) {
+            f = fresh(); assert(run(&f, image, length) == 0 && !f.invalid);
         }
         printf("Mock USB protocol CPU: %.3f ms/image (%ld bytes, %u blocks)\n",
             1000.0 * (clock() - begin) / CLOCKS_PER_SEC / 100, length, f.blocks);
@@ -187,3 +228,4 @@ int main(int argc, char **argv)
     puts("PASS: validation, framing, retry bounds, every transfer failure and short transfer");
     return 0;
 }
+#endif
