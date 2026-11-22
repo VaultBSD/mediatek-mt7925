@@ -29,6 +29,12 @@ struct mt7925_rx_mapping {
 	bool loaded;
 };
 
+struct mt7925_rx_ring {
+	struct mt7925_rx_dma dma;
+	struct mt7925_rx_buf *slots;
+	unsigned int count;
+};
+
 static inline int
 mt7925_rx_dma_init(struct mt7925_rx_dma *dma, bus_dma_tag_t parent, size_t size)
 {
@@ -146,6 +152,68 @@ mt7925_rx_dma_destroy(struct mt7925_rx_dma *dma)
 	if (error == 0)
 		*dma = (struct mt7925_rx_dma){0};
 	return (error);
+}
+
+static inline int
+mt7925_rx_ring_reclaim(struct mt7925_rx_ring *ring, bool quiesced)
+{
+	if (!quiesced)
+		return (EBUSY);
+	for (unsigned int i = 0; i < ring->count; i++)
+		if (ring->slots[i].device_owned)
+			mt7925_rx_buf_complete(&ring->slots[i]);
+	return (0);
+}
+
+static inline int
+mt7925_rx_ring_destroy(struct mt7925_rx_ring *ring)
+{
+	int error;
+
+	for (unsigned int i = 0; i < ring->count; i++)
+		if (ring->slots[i].device_owned)
+			return (EBUSY);
+	for (unsigned int i = 0; i < ring->count; i++)
+		mt7925_rx_buf_free(&ring->slots[i]);
+	error = mt7925_rx_dma_destroy(&ring->dma);
+	if (error == 0)
+		*ring = (struct mt7925_rx_ring){0};
+	return (error);
+}
+
+static inline int
+mt7925_rx_ring_init(struct mt7925_rx_ring *ring, bus_dma_tag_t parent,
+    struct mt7925_rx_buf *slots, unsigned int count, size_t size)
+{
+	int error;
+
+	if (ring->dma.tag != NULL)
+		return (EBUSY);
+	if (slots == NULL || count < 2)
+		return (EINVAL);
+	error = mt7925_rx_dma_init(&ring->dma, parent, size);
+	if (error != 0)
+		return (error);
+	ring->slots = slots;
+	for (ring->count = 0; ring->count < count; ring->count++) {
+		error = mt7925_rx_buf_alloc(&ring->dma, &slots[ring->count]);
+		if (error != 0) {
+			mt7925_rx_ring_destroy(ring);
+			return (error);
+		}
+	}
+	return (0);
+}
+
+static inline int
+mt7925_rx_ring_complete(struct mt7925_rx_ring *ring, unsigned int index,
+    bool descriptor_done)
+{
+	if (index >= ring->count)
+		return (EINVAL);
+	if (!descriptor_done)
+		return (EAGAIN);
+	return (mt7925_rx_buf_complete(&ring->slots[index]));
 }
 
 #endif

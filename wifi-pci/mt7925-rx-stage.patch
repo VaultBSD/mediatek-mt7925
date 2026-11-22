@@ -1,0 +1,320 @@
+diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/mt76/dma.c
+--- orig/sys/contrib/dev/mediatek/mt76/dma.c	2026-06-12 18:23:43.000000000 +0200
++++ work/sys/contrib/dev/mediatek/mt76/dma.c	2026-11-22 22:57:46.702263443 +0100
+@@ -10,6 +10,10 @@
+ #endif
+ #include "mt76.h"
+ #include "dma.h"
++#ifdef MT7925_FREEBSD_RX_STAGE
++#include "mt76_connac.h"
++#include "rx_dma.h"
++#endif
+ 
+ static struct mt76_txwi_cache *
+ mt76_alloc_txwi(struct mt76_dev *dev)
+@@ -757,6 +761,17 @@
+ 	while (q->queued < q->ndesc - 1) {
+ 		struct mt76_queue_buf qbuf = {};
+ 		void *buf = NULL;
++#ifdef MT7925_FREEBSD_RX_STAGE
++		struct mt7925_rx_buf *slot;
++
++		if (!q->native_rx)
++			break;
++		slot = &q->native_rx->slots[q->head];
++		if (mt7925_rx_buf_post(slot))
++			break;
++		qbuf.addr = slot->addr + q->buf_offset;
++		buf = slot->data;
++#else
+ 		int offset;
+ 
+ 		if (mt76_queue_is_wed_rro_ind(q) ||
+@@ -770,10 +785,15 @@
+ 		qbuf.addr = page_pool_get_dma_addr(virt_to_head_page(buf)) +
+ 			    offset + q->buf_offset;
+ done:
++#endif
+ 		qbuf.len = len - q->buf_offset;
+ 		qbuf.skip_unmap = false;
+ 		if (mt76_dma_add_rx_buf(dev, q, &qbuf, buf) < 0) {
++#ifdef MT7925_FREEBSD_RX_STAGE
++			mt7925_rx_buf_complete(slot);
++#else
+ 			mt76_put_page_pool_buf(buf, allow_direct);
++#endif
+ 			break;
+ 		}
+ 		frames++;
+@@ -797,6 +817,45 @@
+ 	return frames;
+ }
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++static void
++mt76_native_rx_release(void *arg)
++{
++	struct mt7925_rx_ring *ring = arg;
++	int error;
++
++	error = mt7925_rx_ring_destroy(ring);
++	if (error)
++		printf("mt76 RX ring not quiesced: %d\n", error);
++}
++
++static int
++mt76_native_rx_alloc(struct mt76_dev *dev, struct mt76_queue *q)
++{
++	struct mt7925_rx_ring *ring;
++	struct mt7925_rx_buf *slots;
++	int error;
++
++	if (!is_mt7925(dev) || q->flags || !mt76_is_mmio(dev))
++		return -EOPNOTSUPP;
++	if (q->buf_offset >= SKB_WITH_OVERHEAD(q->buf_size))
++		return -EINVAL;
++	ring = devm_kzalloc(dev->dev, sizeof(*ring), GFP_KERNEL);
++	slots = devm_kcalloc(dev->dev, q->ndesc, sizeof(*slots), GFP_KERNEL);
++	if (!ring || !slots)
++		return -ENOMEM;
++	error = mt7925_rx_ring_init(ring, bus_get_dma_tag(dev->dma_dev->bsddev),
++				   slots, q->ndesc, q->buf_size);
++	if (error)
++		return -error;
++	error = devm_add_action_or_reset(dev->dev, mt76_native_rx_release, ring);
++	if (error)
++		return error;
++	q->native_rx = ring;
++	return 0;
++}
++#endif
++
+ static int
+ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
+ 		     int idx, int n_desc, int bufsize,
+@@ -837,7 +896,11 @@
+ 	if (!q->entry)
+ 		return -ENOMEM;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	ret = mt76_queue_is_rx(dev, q) ? mt76_native_rx_alloc(dev, q) : 0;
++#else
+ 	ret = mt76_create_page_pool(dev, q);
++#endif
+ 	if (ret)
+ 		return ret;
+ 
+@@ -869,6 +932,18 @@
+ 	if (!q->ndesc)
+ 		return;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	if (q->native_rx) {
++		spin_lock_bh(&q->lock);
++		mt7925_rx_ring_reclaim(q->native_rx, true);
++		q->queued = 0;
++		dev_kfree_skb(q->rx_head);
++		q->rx_head = NULL;
++		q->rx_discard = false;
++		spin_unlock_bh(&q->lock);
++		return;
++	}
++#endif
+ 	if (mt76_queue_is_npu(q)) {
+ 		mt76_npu_queue_cleanup(dev, q);
+ 		return;
+@@ -903,6 +978,14 @@
+ 	if (!q->ndesc)
+ 		return;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	if (q->native_rx) {
++		mt76_dma_rx_cleanup(dev, q);
++		mt76_dma_queue_reset(dev, q, true);
++		mt76_dma_rx_fill(dev, q, false);
++		return;
++	}
++#endif
+ 	if (!mt76_queue_is_wed_rro_ind(q) &&
+ 	    !mt76_queue_is_wed_rro_rxdmad_c(q) && !mt76_queue_is_npu(q)) {
+ 		int i;
+@@ -961,6 +1044,70 @@
+ 		dev_kfree_skb(skb);
+ }
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++static int
++mt76_native_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
++{
++	int done = 0;
++
++	while (done < budget && q->queued) {
++		struct mt76_desc *desc = &q->desc[q->tail];
++		struct mt7925_rx_buf *slot = &q->native_rx->slots[q->tail];
++		u32 ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
++		bool last = ctrl & MT_DMA_CTL_LAST_SEC0;
++		unsigned int len = FIELD_GET(MT_DMA_CTL_SD_LEN0, ctrl);
++		struct sk_buff *skb = q->rx_head;
++		bool drop;
++		u32 info;
++		void *data;
++
++		if (mt7925_rx_ring_complete(q->native_rx, q->tail,
++					   ctrl & MT_DMA_CTL_DMA_DONE))
++			break;
++		rmb();
++		info = le32_to_cpu(READ_ONCE(desc->info));
++		mt76_dma_should_drop_buf(&drop, ctrl,
++					le32_to_cpu(READ_ONCE(desc->buf1)), info);
++		q->entry[q->tail].buf = NULL;
++		q->tail = (q->tail + 1) % q->ndesc;
++		q->queued--;
++		done++;
++
++		if (drop || q->rx_discard || len == 0 ||
++		    len > SKB_WITH_OVERHEAD(q->buf_size) - q->buf_offset)
++			goto discard;
++		data = (u8 *)slot->data + q->buf_offset;
++		if (!skb) {
++			if (last && dev->drv->rx_check &&
++			    !dev->drv->rx_check(dev, data, len))
++				goto discard;
++			/* Bound linear assembly of split packets. */
++			skb = alloc_skb(last ? len : 16384, GFP_ATOMIC);
++			if (!skb)
++				goto discard;
++			*(u32 *)skb->cb = info;
++		}
++		if (len > skb_tailroom(skb))
++			goto discard;
++		skb_put_data(skb, data, len);
++		if (last) {
++			q->rx_head = NULL;
++			dev->drv->rx_skb(dev, q - dev->q_rx, skb, &info);
++		} else {
++			q->rx_head = skb;
++		}
++		continue;
++
++discard:
++		dev_kfree_skb(skb);
++		q->rx_head = NULL;
++		q->rx_discard = !last;
++	}
++	mt76_dma_rx_fill(dev, q, true);
++	return done;
++}
++#endif
++
+ static int
+ mt76_dma_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
+ {
+@@ -971,6 +1118,10 @@
+ 	bool allow_direct = !mt76_queue_is_wed_rx(q);
+ 	bool more;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	if (q->native_rx)
++		return mt76_native_rx_process(dev, q, budget);
++#endif
+ 	if ((q->flags & MT_QFLAG_WED_RRO_EN) ||
+ 	    (IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) &&
+ 	     mt76_queue_is_wed_tx_free(q))) {
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt76.h work/sys/contrib/dev/mediatek/mt76/mt76.h
+--- orig/sys/contrib/dev/mediatek/mt76/mt76.h	2026-06-12 18:23:43.000000000 +0200
++++ work/sys/contrib/dev/mediatek/mt76/mt76.h	2026-11-22 22:56:29.945037171 +0100
+@@ -24,6 +24,9 @@
+ #endif
+ #include <net/mac80211.h>
+ #include <net/page_pool/helpers.h>
++#if defined(__FreeBSD__)
++#define MT7925_FREEBSD_RX_STAGE 1
++#endif
+ #include "util.h"
+ #include "testmode.h"
+ 
+@@ -270,6 +273,10 @@
+ 	dma_addr_t desc_dma;
+ 	struct sk_buff *rx_head;
+ 	struct page_pool *page_pool;
++#ifdef MT7925_FREEBSD_RX_STAGE
++	struct mt7925_rx_ring *native_rx;
++	bool rx_discard;
++#endif
+ };
+ 
+ struct mt76_mcu_ops {
+@@ -2024,6 +2031,7 @@
+ 				allow_direct);
+ }
+ 
++#ifndef MT7925_FREEBSD_RX_STAGE
+ static inline void *
+ mt76_get_page_pool_buf(struct mt76_queue *q, u32 *offset, u32 size)
+ {
+@@ -2040,6 +2048,7 @@
+ 	return (void *)((uintptr_t)page_address(page) + *offset);
+ #endif
+ }
++#endif
+ 
+ static inline void mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked)
+ {
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/mediatek/mt76/mt7925/pci.c
+--- orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c	2026-06-12 18:23:43.000000000 +0200
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/pci.c	2026-11-22 22:55:51.318420073 +0100
+@@ -318,6 +318,10 @@
+ 	int ret;
+ 	u16 cmd;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	/* shortcut: refuse physical attach until DMA teardown is validated. */
++	return -EOPNOTSUPP;
++#endif
+ 	ret = pcim_enable_device(pdev);
+ 	if (ret)
+ 		return ret;
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt792x_dma.c work/sys/contrib/dev/mediatek/mt76/mt792x_dma.c
+--- orig/sys/contrib/dev/mediatek/mt76/mt792x_dma.c	2026-06-12 18:23:43.000000000 +0200
++++ work/sys/contrib/dev/mediatek/mt76/mt792x_dma.c	2026-11-22 22:55:51.318420073 +0100
+@@ -194,6 +194,10 @@
+ 
+ 	mt76_tx_status_check(&dev->mt76, true);
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	if (is_mt7925(&dev->mt76))
++		return 0;
++#endif
+ 	return mt792x_dma_enable(dev);
+ }
+ 
+@@ -201,6 +205,13 @@
+ {
+ 	int i, err;
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	if (is_mt7925(&dev->mt76)) {
++		err = mt792x_dma_disable(dev, false);
++		if (err)
++			return err;
++	}
++#endif
+ 	/* clean up hw queues */
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.phy.q_tx); i++)
+ 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[i], true);
+@@ -223,6 +234,10 @@
+ 	mt76_for_each_q_rx(&dev->mt76, i)
+ 		mt76_queue_rx_reset(dev, i);
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++	if (is_mt7925(&dev->mt76))
++		return mt792x_dma_enable(dev);
++#endif
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(mt792x_wpdma_reset);
+@@ -372,4 +387,3 @@
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(mt792x_wfsys_reset);
+-

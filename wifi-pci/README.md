@@ -6,43 +6,19 @@ reports PCI **`14c3:0717`**. Its separate USB Bluetooth function is
 
 ## Build status
 
-FreeBSD 15.1-RELEASE-p7 contains the imported `mt76` port, including the
-exact PCI ID in `sys/contrib/dev/mediatek/mt76/mt7925/pci.c`. Neither
-`mt76_core.ko` nor `if_mt7925.ko` is installed in the GENERIC test guest.
-Build the core and chipset components independently to expose their
-respective compiler errors:
+On FreeBSD 15.1-RELEASE-p7 with matching source in `/usr/src`, run
+this from the MediaTek repository root:
 
 ```sh
-make -C /usr/src/sys/modules/mt76/core
-make -C /usr/src/sys/modules/mt76/mt7925
+sh wifi-pci/build-stage.sh
 ```
 
-Stage a copy of the source before applying
-[`mt7925-init-work.patch`](mt7925-init-work.patch):
-
-```sh
-work=$(mktemp -d /var/tmp/mt7925-pci.XXXXXX)
-mkdir -p "$work/sys/contrib/dev/mediatek" "$work/obj"
-cp -R /usr/src/sys/contrib/dev/mediatek/mt76 "$work/sys/contrib/dev/mediatek/"
-patch -d "$work" -p0 -F0 < wifi-pci/mt7925-init-work.patch
-export MAKEOBJDIRPREFIX="$work/obj"
-mod=/usr/src/sys/modules/mt76/mt7925
-dev="$work/sys/contrib/dev/mediatek/mt76/mt7925"
-make -C "$mod" DEVDIR="$dev" obj
-make -C "$mod" DEVDIR="$dev" -k
-```
-
-Run those commands from the MediaTek repository root. The patch uses
-the standard `schedule_work()` API for startup work rather than
-referencing Linux's internal `system_percpu_wq` symbol. The staged build
-no longer reports that symbol as undeclared.
-
-Both builds still fail at `page_pool_alloc_frag()`. Adding only a
-declaration or alias is not enough: FreeBSD's current page-pool helpers
-do not allocate or recycle buffers, `page_pool_get_dma_addr()` returns
-zero, and the SKB recycle hook is a stub. Implement and verify RX DMA
-mapping, buffer ownership, and teardown before enabling PCI attach.
-Do not load an artifact built by replacing these operations with stubs.
+The script stages a copy without editing `/usr/src` and prints the
+paths and hashes of `mt76_core.ko` and `if_mt7925.ko`. Both modules
+compiled, loaded together, and unloaded on GENERIC with no PCI
+device passed through. The chipset build includes `pci.c`, but
+its staged probe returns `EOPNOTSUPP` before enabling the device.
+Do not install these modules for normal use.
 
 ## FreeBSD RX DMA foundation
 
@@ -53,21 +29,23 @@ buffer or destroy a tag with outstanding maps. Callers must serialize
 operations per ring and must observe completion or stop DMA before
 reclaiming buffers.
 
-The standalone test uses real FreeBSD `bus_dma` with no hardware
-attached and injects one mapping failure to check cleanup:
+The standalone test uses real FreeBSD `bus_dma` and simulated
+completion/reset. It injects failures on the first and third mappings
+to check partial allocation cleanup:
 
 ```sh
 make -C wifi-pci/tests
 sudo kldload "$PWD/wifi-pci/tests/mt7925_rx_dma_test.ko"
 sudo kldunload mt7925_rx_dma_test
-sudo dmesg | grep 'mt7925 RX DMA:'
+sudo dmesg | grep -E 'mt7925 RX (DMA|ring):'
 ```
 
-Run on a matching FreeBSD test kernel. This helper is **not yet wired
-into `mt76`**. Next, use it for the non-offloaded PCIe receive rings and
-copy completed data into a regular SKB; LinuxKPI's `napi_build_skb()`
-and SKB recycling aren't implemented on this tree. Check ring reset and
-partially initialized queues before making the module attachable.
+The [staged integration](mt7925-rx-stage.patch) uses this helper
+for the non-offloaded MT7925 PCIe RX rings, copies completed payloads
+into regular SKBs, and moves reset reclaim/refill before DMA restart.
+The fixture exercises ring ownership, not the `mt76` poller, live
+descriptor writes, or PCI teardown. Verify the integrated descriptor
+path and DMA quiescence on reset and detach before allowing probe.
 
 After the build and RX ownership checks pass, the hardware test must
 verify probe and firmware startup, scanning, association, two-way
