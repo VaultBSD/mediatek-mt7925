@@ -9,10 +9,12 @@ the complete section map before downloading, transfers firmware in 250-byte
 blocks, handles busy/already-loaded sections, bypasses MT7925 sleep protection
 and enables the Bluetooth function. Every USB request and retry loop is bounded.
 
-**Status:** compiled for 15.1-RELEASE-p7 and loaded into matching KASAN and
-KMSAN kernels. Firmware download, attachment and radio operation on the physical
-device have not yet been verified. Warm reset recovery and suspend/resume are
-not implemented. This is not yet a fully validated driver.
+The physical device initialized its firmware on 15.1-RELEASE-p7 in
+`freebsd-test` under KASAN. It discovered the Mercusys peer and exchanged
+Bluetooth Classic L2CAP packets in both directions. All 600 exchanges
+completed successfully. The tracked USB, firmware, Netgraph and mbuf
+allocations returned to their baseline counts after the exchange. Warm reset
+recovery, suspend and resume, pairing and audio still need validation.
 
 ## Build
 

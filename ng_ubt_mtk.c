@@ -120,8 +120,12 @@ mtk_attach(device_t dev)
         return error;
     }
     device_printf(dev, "MT7925 firmware initialized; attaching USB HCI\n");
-    return ((device_attach_t *)kobj_lookup_method(&ubt_driver, NULL,
+    error = ((device_attach_t *)kobj_lookup_method(&ubt_driver, NULL,
         &device_attach_desc)->func)(dev);
+    /* Interface 2 is the same controller's additional ISO transport. */
+    if (error == 0 && usbd_get_iface(uaa->device, 2) != NULL)
+        usbd_set_parent_iface(uaa->device, 2, uaa->info.bIfaceIndex);
+    return error;
 }
 
 static int
