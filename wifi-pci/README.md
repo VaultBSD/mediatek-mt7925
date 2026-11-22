@@ -44,6 +44,31 @@ zero, and the SKB recycle hook is a stub. Implement and verify RX DMA
 mapping, buffer ownership, and teardown before enabling PCI attach.
 Do not load an artifact built by replacing these operations with stubs.
 
+## FreeBSD RX DMA foundation
+
+[`rx_dma.h`](rx_dma.h) allocates one bus-DMA segment per RX buffer,
+within the card's 32-bit DMA address limit. It synchronizes before
+posting and after completion, and refuses to free a device-owned
+buffer or destroy a tag with outstanding maps. Callers must serialize
+operations per ring and must observe completion or stop DMA before
+reclaiming buffers.
+
+The standalone test uses real FreeBSD `bus_dma` with no hardware
+attached and injects one mapping failure to check cleanup:
+
+```sh
+make -C wifi-pci/tests
+sudo kldload "$PWD/wifi-pci/tests/mt7925_rx_dma_test.ko"
+sudo kldunload mt7925_rx_dma_test
+sudo dmesg | grep 'mt7925 RX DMA:'
+```
+
+Run on a matching FreeBSD test kernel. This helper is **not yet wired
+into `mt76`**. Next, use it for the non-offloaded PCIe receive rings and
+copy completed data into a regular SKB; LinuxKPI's `napi_build_skb()`
+and SKB recycling aren't implemented on this tree. Check ring reset and
+partially initialized queues before making the module attachable.
+
 After the build and RX ownership checks pass, the hardware test must
 verify probe and firmware startup, scanning, association, two-way
 traffic with the approved laptop, detach and restart, and suspend/resume.
