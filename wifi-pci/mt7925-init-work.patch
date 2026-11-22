@@ -1,0 +1,5 @@
+--- sys/contrib/dev/mediatek/mt76/mt7925/init.c.orig
++++ sys/contrib/dev/mediatek/mt76/mt7925/init.c
+@@ -283 +283 @@
+-	queue_work(system_percpu_wq, &dev->init_work);
++	schedule_work(&dev->init_work);

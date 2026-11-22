@@ -1,7 +1,8 @@
 # MediaTek MT7925 Bluetooth on FreeBSD 15.1
 
 USB **0e8d:0717** is the Bluetooth function of an MT7925/RZ717 combo card.
-The card's PCIe Wi-Fi function requires a separate Wi-Fi driver.
+The card's PCIe Wi-Fi function requires a separate driver; see the
+[MT7925 PCIe port status](wifi-pci/README.md).
 
 This experimental `ng_ubt_mtk.ko` driver initializes the Bluetooth firmware
 and inherits FreeBSD's `ng_ubt` USB HCI transport. The protocol engine validates
