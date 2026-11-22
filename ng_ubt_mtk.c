@@ -91,7 +91,7 @@ mtk_attach(device_t dev)
     struct usb_attach_arg *uaa = device_get_ivars(dev);
     const struct firmware *fw;
     struct usb_xfer *xfer = NULL;
-    struct mtx mutex;
+    struct mtx mutex = {0};
     struct mt7925_io io = {uaa->device, mtk_ctrl, mtk_sleep};
     uint8_t iface = uaa->info.bIfaceIndex;
     int error;
