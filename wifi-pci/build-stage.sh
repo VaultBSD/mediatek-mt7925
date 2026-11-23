@@ -10,6 +10,10 @@ mkdir -p "$work/sys/contrib/dev/mediatek" "$work/obj"
 cp -R "$src/sys/contrib/dev/mediatek/mt76" "$work/sys/contrib/dev/mediatek/"
 patch -d "$work" -p0 -F0 < "$here/mt7925-init-work.patch"
 patch -d "$work" -p1 -F0 < "$here/mt7925-rx-stage.patch"
+if [ "${MT7925_ATTACH_TEST:-0}" = 1 ]; then
+	echo "Lab build: enabling probe for PCI 14c3:0717 only"
+	patch -d "$work" -p0 -F0 < "$here/mt7925-lab-probe.patch"
+fi
 common="$work/sys/contrib/dev/mediatek/mt76"
 cp "$here/rx_dma.h" "$common/"
 cp "$here/tests/rx_poll_test.inc" "$common/"

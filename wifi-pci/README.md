@@ -20,6 +20,14 @@ device passed through. The chipset build includes `pci.c`, but
 its staged native probe returns `ENXIO` before enabling the device.
 Do not install these modules for normal use.
 
+For an isolated VFIO guest only, `MT7925_ATTACH_TEST=1 sh
+wifi-pci/build-stage.sh` enables the probe for `14c3:0717` without
+changing the default build. The first hardware run attached and
+loaded both Wi-Fi firmware images from `/boot/firmware/mediatek/mt7925/`.
+The firmware later timed out on band configuration and scanning, so
+association did not succeed. Detach returned `ETIMEDOUT` and kept
+resources attached; do not force detach or unbind VFIO after this error.
+
 ## FreeBSD RX DMA foundation
 
 [`rx_dma.h`](rx_dma.h) allocates one bus-DMA segment per RX buffer,
@@ -76,7 +84,7 @@ failure leaves the device offline and retains DMA resources until
 checked detach. The fixture exercises this failure handler with idle
 and stuck DMA after software is paused. It does not exercise native
 attach, real PCIe drain, or successful detach. Probe remains disabled
-pending safe hardware validation.
+by default.
 
 After the build and RX ownership checks pass, the hardware test must
 verify probe and firmware startup, scanning, association, two-way
