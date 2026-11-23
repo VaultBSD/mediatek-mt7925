@@ -28,6 +28,15 @@ The firmware later timed out on band configuration and scanning, so
 association did not succeed. Detach returned `ETIMEDOUT` and kept
 resources attached; do not force detach or unbind VFIO after this error.
 
+For MCU diagnostics, also set `MT7925_MCU_TRACE=1`. The lab
+trace records `BAND_CONFIG` and `SCAN_REQ` submission and response,
+including software and hardware ring indices, DMA DONE, and IRQ
+state. It is off in ordinary and attach-only builds.
+The traced hardware retest reproduced a scan timeout after TX DMA
+completion and passed checked detach with the duplicate TX worker
+park removed. A command reply alone does not prove scanning worked:
+the scan cache was empty.
+
 ## FreeBSD RX DMA foundation
 
 [`rx_dma.h`](rx_dma.h) allocates one bus-DMA segment per RX buffer,

@@ -1,6 +1,6 @@
 diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/mt76/dma.c
 --- orig/sys/contrib/dev/mediatek/mt76/dma.c	2026-06-12 18:23:43.000000000 +0200
-+++ work/sys/contrib/dev/mediatek/mt76/dma.c	2026-11-22 23:15:15.755076093 +0100
++++ work/sys/contrib/dev/mediatek/mt76/dma.c	2026-11-23 01:20:57.944707004 +0100
 @@ -10,6 +10,10 @@
  #endif
  #include "mt76.h"
@@ -296,9 +296,43 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/
  static void
  mt76_dma_rx_queue_init(struct mt76_dev *dev, enum mt76_rxq_id qid,
  		       int (*poll)(struct napi_struct *napi, int budget))
+@@ -1155,12 +1347,18 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_dma_attach);
+ 
++#ifdef MT7925_FREEBSD_RX_STAGE
++void mt76_dma_cleanup_paused(struct mt76_dev *dev)
++#else
+ void mt76_dma_cleanup(struct mt76_dev *dev)
++#endif
+ {
+ 	int i;
+ 
++#ifndef MT7925_FREEBSD_RX_STAGE
+ 	mt76_worker_disable(&dev->tx_worker);
+ 	napi_disable(&dev->tx_napi);
++#endif
+ 	netif_napi_del(&dev->tx_napi);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
+@@ -1201,4 +1399,14 @@
+ 	free_netdev(dev->napi_dev);
+ 	free_netdev(dev->tx_napi_dev);
+ }
++#ifdef MT7925_FREEBSD_RX_STAGE
++EXPORT_SYMBOL_GPL(mt76_dma_cleanup_paused);
++
++void mt76_dma_cleanup(struct mt76_dev *dev)
++{
++	mt76_worker_disable(&dev->tx_worker);
++	napi_disable(&dev->tx_napi);
++	mt76_dma_cleanup_paused(dev);
++}
++#endif
+ EXPORT_SYMBOL_GPL(mt76_dma_cleanup);
 diff -ru orig/sys/contrib/dev/mediatek/mt76/mt76.h work/sys/contrib/dev/mediatek/mt76/mt76.h
 --- orig/sys/contrib/dev/mediatek/mt76/mt76.h	2026-06-12 18:23:43.000000000 +0200
-+++ work/sys/contrib/dev/mediatek/mt76/mt76.h	2026-11-22 23:15:15.755076093 +0100
++++ work/sys/contrib/dev/mediatek/mt76/mt76.h	2026-11-23 01:20:57.944707004 +0100
 @@ -24,6 +24,9 @@
  #endif
  #include <net/mac80211.h>
@@ -320,17 +354,18 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt76.h work/sys/contrib/dev/mediatek
  };
  
  struct mt76_mcu_ops {
-@@ -2016,6 +2023,9 @@
+@@ -2016,6 +2023,10 @@
  int mt76_rx_token_consume(struct mt76_dev *dev, void *ptr,
  			  struct mt76_txwi_cache *r, dma_addr_t phys);
  int mt76_create_page_pool(struct mt76_dev *dev, struct mt76_queue *q);
 +#ifdef MT7925_FREEBSD_RX_STAGE
 +void mt76_dma_free_descs(struct mt76_dev *dev);
++void mt76_dma_cleanup_paused(struct mt76_dev *dev);
 +#endif
  static inline void mt76_put_page_pool_buf(void *buf, bool allow_direct)
  {
  	struct page *page = virt_to_head_page(buf);
-@@ -2024,6 +2034,7 @@
+@@ -2024,6 +2035,7 @@
  				allow_direct);
  }
  
@@ -338,7 +373,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt76.h work/sys/contrib/dev/mediatek
  static inline void *
  mt76_get_page_pool_buf(struct mt76_queue *q, u32 *offset, u32 size)
  {
-@@ -2040,6 +2051,7 @@
+@@ -2040,6 +2052,7 @@
  	return (void *)((uintptr_t)page_address(page) + *offset);
  #endif
  }
@@ -494,8 +529,8 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/mt7925.h work/sys/contrib/dev
  void mt7925_set_runtime_pm(struct mt792x_dev *dev);
 diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/mediatek/mt76/mt7925/pci.c
 --- orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c	2026-06-12 18:23:43.000000000 +0200
-+++ work/sys/contrib/dev/mediatek/mt76/mt7925/pci.c	2026-11-22 23:15:46.679574167 +0100
-@@ -34,13 +34,21 @@
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/pci.c	2026-11-23 01:20:57.944707004 +0100
+@@ -34,13 +34,22 @@
  
  static void mt7925e_unregister_device(struct mt792x_dev *dev)
  {
@@ -511,13 +546,14 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
 +#ifdef MT7925_FREEBSD_RX_STAGE
 +	mt76_unregister_device(&dev->mt76);
 +	mt7925_tx_token_put(dev);
-+	mt76_dma_cleanup(&dev->mt76);
++	/* Checked detach has already parked TX and drained NAPI. */
++	mt76_dma_cleanup_paused(&dev->mt76);
 +	skb_queue_purge(&dev->mt76.mcu.res_q);
 +#else
  	cancel_work_sync(&dev->init_work);
  	mt76_unregister_device(&dev->mt76);
  	mt76_for_each_q_rx(&dev->mt76, i)
-@@ -56,6 +64,7 @@
+@@ -56,6 +65,7 @@
  	skb_queue_purge(&dev->mt76.mcu.res_q);
  
  	tasklet_disable(&dev->mt76.irq_tasklet);
@@ -525,7 +561,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  }
  
  static void mt7925_reg_remap_restore(struct mt792x_dev *dev)
-@@ -267,7 +276,11 @@
+@@ -267,7 +277,11 @@
  			  mt792x_poll_tx);
  	napi_enable(&dev->mt76.tx_napi);
  
@@ -537,7 +573,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  }
  
  static int mt7925_pci_probe(struct pci_dev *pdev,
-@@ -322,6 +335,11 @@
+@@ -322,6 +336,11 @@
  	if (ret)
  		return ret;
  
@@ -549,7 +585,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  	ret = pcim_iomap_regions(pdev, BIT(0), pci_name(pdev));
  	if (ret)
  		return ret;
-@@ -331,7 +349,9 @@
+@@ -331,7 +350,9 @@
  		cmd |= PCI_COMMAND_MEMORY;
  		pci_write_config_word(pdev, PCI_COMMAND, cmd);
  	}
@@ -559,7 +595,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  
  	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_ALL_TYPES);
  	if (ret < 0)
-@@ -404,9 +424,16 @@
+@@ -404,9 +425,16 @@
  	if (ret)
  		goto err_free_dev;
  
@@ -576,7 +612,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  
  	ret = devm_request_irq(mdev->dev, pdev->irq, mt792x_irq_handler,
  			       IRQF_SHARED, KBUILD_MODNAME, dev);
-@@ -417,14 +444,33 @@
+@@ -417,14 +445,33 @@
  	if (ret)
  		goto err_free_irq;
  
@@ -610,7 +646,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  err_free_dev:
  	mt76_free_device(&dev->mt76);
  err_free_pci_vec:
-@@ -438,9 +484,17 @@
+@@ -438,9 +485,17 @@
  	struct mt76_dev *mdev = pci_get_drvdata(pdev);
  	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
  
@@ -628,7 +664,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  	mt76_free_device(&dev->mt76);
  	pci_free_irq_vectors(pdev);
  }
-@@ -607,10 +661,12 @@
+@@ -607,10 +662,12 @@
  #endif
  }
  
@@ -641,7 +677,7 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci.c work/sys/contrib/dev/me
  
  static int mt7925_pci_resume(struct device *device)
  {
-@@ -636,11 +692,108 @@
+@@ -636,11 +693,108 @@
  	.id_table	= mt7925_pci_device_table,
  	.probe		= mt7925_pci_probe,
  	.remove		= mt7925_pci_remove,
