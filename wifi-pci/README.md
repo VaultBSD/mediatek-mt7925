@@ -43,6 +43,12 @@ the scan cache was empty on that run. A later RX-traced run received
 both replies and scan-done events, found eight networks, and associated.
 It did not reproduce the timeout and panicked during station removal.
 
+After booting a lab build with the physical endpoint attached, run
+`sh wifi-pci/tests/sta-lifecycle.sh /path/to/wpa_supplicant.conf` in
+the FreeBSD guest as root. The test checks WPA completion, explicit
+disconnect and reconnect, and checked detach. It does not run DHCP
+or send an IP workload.
+
 ## FreeBSD RX DMA foundation
 
 [`rx_dma.h`](rx_dma.h) allocates one bus-DMA segment per RX buffer,

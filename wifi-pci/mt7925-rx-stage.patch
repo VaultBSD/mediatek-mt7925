@@ -505,6 +505,19 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/mac.c work/sys/contrib/dev/me
  	dev->hw_full_reset = false;
  	pm->suspended = false;
  	ieee80211_wake_queues(hw);
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/main.c work/sys/contrib/dev/mediatek/mt76/mt7925/main.c
+--- orig/sys/contrib/dev/mediatek/mt76/mt7925/main.c	2026-11-23 01:30:03.602592106 +0100
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/main.c	2026-11-23 01:30:20.834848642 +0100
+@@ -1183,7 +1183,8 @@
+ 		mlink->sta = NULL;
+ 		mlink->pri_link = NULL;
+ 
+-		if (link_sta != mlink->pri_link) {
++		/* __mt76_sta_remove() owns the embedded station WCID. */
++		if (mlink != &msta->deflink) {
+ 			mt76_wcid_cleanup(mdev, wcid);
+ 			mt76_wcid_mask_clear(mdev->wcid_mask, wcid->idx);
+ 		}
 diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/mt7925.h work/sys/contrib/dev/mediatek/mt76/mt7925/mt7925.h
 --- orig/sys/contrib/dev/mediatek/mt76/mt7925/mt7925.h	2026-06-12 18:23:43.000000000 +0200
 +++ work/sys/contrib/dev/mediatek/mt76/mt7925/mt7925.h	2026-11-22 23:14:46.756609040 +0100
@@ -879,6 +892,30 @@ diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci_mac.c work/sys/contrib/de
  
  	local_bh_disable();
  	mt76_for_each_q_rx(&dev->mt76, i) {
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt792x_core.c work/sys/contrib/dev/mediatek/mt76/mt792x_core.c
+--- orig/sys/contrib/dev/mediatek/mt76/mt792x_core.c	2026-06-12 18:23:43.000000000 +0200
++++ work/sys/contrib/dev/mediatek/mt76/mt792x_core.c	2026-11-23 10:37:41.666370080 +0100
+@@ -97,7 +97,20 @@
+ 		link_id = u32_get_bits(info->control.flags,
+ 				       IEEE80211_TX_CTRL_MLO_LINK);
+ 		sta = (struct mt792x_sta *)control->sta->drv_priv;
++#ifdef MT7925_FREEBSD_RX_STAGE
++		/* FreeBSD can still have TX queued for a station not in the driver. */
++		if (!sta->vif) {
++			ieee80211_free_txskb(hw, skb);
++			return;
++		}
++#endif
+ 		mlink = mt792x_sta_to_link(sta, link_id);
++#ifdef MT7925_FREEBSD_RX_STAGE
++		if (!mlink || !mlink->sta) {
++			ieee80211_free_txskb(hw, skb);
++			return;
++		}
++#endif
+ 		wcid = &mlink->wcid;
+ 	}
+ 
 diff -ru orig/sys/contrib/dev/mediatek/mt76/mt792x_dma.c work/sys/contrib/dev/mediatek/mt76/mt792x_dma.c
 --- orig/sys/contrib/dev/mediatek/mt76/mt792x_dma.c	2026-06-12 18:23:43.000000000 +0200
 +++ work/sys/contrib/dev/mediatek/mt76/mt792x_dma.c	2026-11-22 23:11:21.197298275 +0100

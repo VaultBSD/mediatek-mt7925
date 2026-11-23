@@ -9,6 +9,47 @@ struct mt7925_lifecycle_test {
 	unsigned int accesses;
 };
 
+static int
+mt7925_tx_without_station_test(struct mt792x_dev *dev)
+{
+	struct ieee80211_hw hw = { .priv = &dev->mphy };
+	struct ieee80211_tx_control control = {};
+	struct ieee80211_vif *vif;
+	struct mt792x_sta *sta;
+	int error = ENOMEM;
+
+	control.sta = kzalloc(sizeof(*control.sta) + sizeof(*sta), GFP_KERNEL);
+	vif = kzalloc(sizeof(*vif) + sizeof(struct mt792x_vif), GFP_KERNEL);
+	if (!control.sta || !vif)
+		goto done;
+	sta = (void *)control.sta->drv_priv;
+	dev->mphy.dev = &dev->mt76;
+	for (int i = 0; i < 2; i++) {
+		struct sk_buff *skb = alloc_skb(0, GFP_KERNEL);
+		bool consumed;
+
+		if (!skb)
+			goto done;
+		/* Test both a missing vif and a vif with no live station link. */
+		if (i == 1)
+			sta->vif = (void *)vif->drv_priv;
+		skb_get(skb);
+		mt792x_tx(&hw, &control, skb);
+		consumed = refcount_read(&skb->refcnt) == 1;
+		kfree_skb(skb);
+		if (!consumed) {
+			error = EIO;
+			goto done;
+		}
+	}
+	error = 0;
+	printf("MT7925 lifecycle: PASS: TX without a driver station returns the frame as failed\n");
+done:
+	kfree(vif);
+	kfree(control.sta);
+	return error;
+}
+
 static u32
 mt7925_lifecycle_read(struct mt76_dev *mdev, u32 reg)
 {
@@ -62,6 +103,10 @@ mt7925_lifecycle_test_run(SYSCTL_HANDLER_ARGS)
 	mdev->bus = &ops;
 	mutex_init(&mdev->mutex);
 	pci_set_drvdata(&test->pci, mdev);
+
+	error = mt7925_tx_without_station_test(&test->dev);
+	if (error)
+		goto done;
 
 	/* Model the state after draining the worker, IRQ and NAPI. There is
 	 * no PCI device or queue infrastructure to restart or release. */
