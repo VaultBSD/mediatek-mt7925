@@ -15,6 +15,7 @@ if [ "${MT7925_ATTACH_TEST:-0}" = 1 ]; then
 	patch -d "$work" -p0 -F0 < "$here/mt7925-lab-probe.patch"
 	if [ "${MT7925_MCU_TRACE:-0}" = 1 ]; then
 		patch -d "$work" -p1 -F0 < "$here/mt7925-mcu-trace.patch"
+		patch -d "$work" -p1 -F0 < "$here/mt7925-rx-event-trace.patch"
 	fi
 fi
 common="$work/sys/contrib/dev/mediatek/mt76"

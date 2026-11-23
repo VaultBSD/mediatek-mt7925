@@ -1,0 +1,140 @@
+diff -ru orig/sys/contrib/dev/mediatek/mt76/dma.c work/sys/contrib/dev/mediatek/mt76/dma.c
+--- orig/sys/contrib/dev/mediatek/mt76/dma.c	2026-11-23 01:24:25.229494183 +0100
++++ work/sys/contrib/dev/mediatek/mt76/dma.c	2026-11-23 01:25:00.192144697 +0100
+@@ -1097,6 +1097,7 @@
+ 		bool drop;
+ 		u32 info;
+ 		void *data;
++		unsigned int idx = q->tail;
+ 
+ 		if (mt7925_rx_ring_complete(q->native_rx, q->tail,
+ 					   ctrl & MT_DMA_CTL_DMA_DONE))
+@@ -1128,6 +1129,10 @@
+ 			goto discard;
+ 		skb_put_data(skb, data, len);
+ 		if (last) {
++			if (mt7925_lab_rx_log(dev))
++				dev_info(dev->dev,
++					 "rx-trace desc deliver q=%td idx=%u dma=%u ctl=%08x len=%u\n",
++					 q - dev->q_rx, idx, Q_READ(q, dma_idx), ctrl, skb->len);
+ 			q->rx_head = NULL;
+ 			dev->drv->rx_skb(dev, q - dev->q_rx, skb, &info);
+ 		} else {
+@@ -1136,6 +1141,11 @@
+ 		continue;
+ 
+ discard:
++		if (mt7925_lab_rx_log(dev))
++			dev_info(dev->dev,
++				 "rx-trace desc discard q=%td idx=%u dma=%u ctl=%08x len=%u drop=%d chain=%d\n",
++				 q - dev->q_rx, idx, Q_READ(q, dma_idx), ctrl, len,
++				 drop, q->rx_discard);
+ 		dev_kfree_skb(skb);
+ 		q->rx_head = NULL;
+ 		q->rx_discard = !last;
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt76.h work/sys/contrib/dev/mediatek/mt76/mt76.h
+--- orig/sys/contrib/dev/mediatek/mt76/mt76.h	2026-11-23 01:24:25.230648564 +0100
++++ work/sys/contrib/dev/mediatek/mt76/mt76.h	2026-11-23 01:25:00.192144697 +0100
+@@ -926,6 +926,8 @@
+ 
+ struct mt76_dev {
+ 	struct mt76_phy phy; /* must be first */
++	bool lab_scan_trace;
++	atomic_t lab_scan_events;
+ 	struct mt76_phy *phys[__MT_MAX_BAND];
+ 	struct mt76_phy *band_phys[NUM_NL80211_BANDS];
+ 
+@@ -1191,6 +1193,12 @@
+ #define __mt76_clear(dev, offset, val)	__mt76_rmw(dev, offset, val, 0)
+ 
+ #define mt76_rr(dev, ...)	(dev)->mt76.bus->rr(&((dev)->mt76), __VA_ARGS__)
++static inline bool
++mt7925_lab_rx_log(struct mt76_dev *dev)
++{
++	return READ_ONCE(dev->lab_scan_trace) &&
++	    atomic_inc_return(&dev->lab_scan_events) <= 256;
++}
+ #define mt76_wr(dev, ...)	(dev)->mt76.bus->wr(&((dev)->mt76), __VA_ARGS__)
+ #define mt76_rmw(dev, ...)	(dev)->mt76.bus->rmw(&((dev)->mt76), __VA_ARGS__)
+ #define mt76_wr_copy(dev, ...)	(dev)->mt76.bus->write_copy(&((dev)->mt76), __VA_ARGS__)
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/mac.c work/sys/contrib/dev/mediatek/mt76/mt7925/mac.c
+--- orig/sys/contrib/dev/mediatek/mt76/mt7925/mac.c	2026-11-23 01:24:25.230648564 +0100
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/mac.c	2026-11-23 01:25:00.192144697 +0100
+@@ -1228,6 +1228,10 @@
+ 	if (type == PKT_TYPE_RX_EVENT && flag == 0x1)
+ 		type = PKT_TYPE_NORMAL_MCU;
+ 
++	if (mt7925_lab_rx_log(mdev))
++		dev_info(mdev->dev, "rx-trace dispatch q=%u type=%u flag=%u len=%u\n",
++			 q, type, flag, skb->len);
++
+ 	switch (type) {
+ 	case PKT_TYPE_TXRX_NOTIFY:
+ 		/* PKT_TYPE_TXRX_NOTIFY can be received only by mmio devices */
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/main.c work/sys/contrib/dev/mediatek/mt76/mt7925/main.c
+--- orig/sys/contrib/dev/mediatek/mt76/mt7925/main.c	2026-06-12 18:23:43.000000000 +0200
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/main.c	2026-11-23 01:25:00.193144711 +0100
+@@ -1348,6 +1348,9 @@
+ 
+ 			switch (le16_to_cpu(tlv->tag)) {
+ 			case UNI_EVENT_SCAN_DONE_BASIC:
++				if (mt7925_lab_rx_log(&phy->dev->mt76))
++					dev_info(phy->dev->mt76.dev, "rx-trace scan BASIC active=%d\n",
++						 test_bit(MT76_HW_SCANNING, &phy->mt76->state));
+ 				if (test_and_clear_bit(MT76_HW_SCANNING, &phy->mt76->state)) {
+ 					struct cfg80211_scan_info info = {
+ 						.aborted = false,
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/mcu.c work/sys/contrib/dev/mediatek/mt76/mt7925/mcu.c
+--- orig/sys/contrib/dev/mediatek/mt76/mt7925/mcu.c	2026-06-12 18:23:43.000000000 +0200
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/mcu.c	2026-11-23 01:25:00.193144711 +0100
+@@ -614,8 +614,18 @@
+ {
+ 	struct mt7925_mcu_rxd *rxd = (struct mt7925_mcu_rxd *)skb->data;
+ 
+-	if (skb_linearize(skb))
++	if (skb_linearize(skb)) {
++		if (mt7925_lab_rx_log(&dev->mt76))
++			dev_info(dev->mt76.dev, "rx-trace MCU linearize failed len=%u\n",
++				 skb->len);
+ 		return;
++	}
++
++	if (skb->len >= sizeof(*rxd) && mt7925_lab_rx_log(&dev->mt76))
++		dev_info(dev->mt76.dev,
++			 "rx-trace MCU %s eid=%02x seq=%u opt=%02x len=%u\n",
++			 rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT ? "unsolicited" : "queue",
++			 rxd->eid, rxd->seq, rxd->option, skb->len);
+ 
+ 	if (rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) {
+ 		mt7925_mcu_uni_rx_unsolicited_event(dev, skb);
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt7925/pci_mcu.c work/sys/contrib/dev/mediatek/mt76/mt7925/pci_mcu.c
+--- orig/sys/contrib/dev/mediatek/mt76/mt7925/pci_mcu.c	2026-11-23 01:24:25.231648579 +0100
++++ work/sys/contrib/dev/mediatek/mt76/mt7925/pci_mcu.c	2026-11-23 01:25:00.192144697 +0100
+@@ -67,6 +67,11 @@
+ 		txq = MT_MCUQ_FWDL;
+ 
+ 	slot = READ_ONCE(mdev->q_mcu[txq]->head);
++	if (cmd == MCU_UNI_CMD(SCAN_REQ)) {
++		atomic_set(&mdev->lab_scan_events, 0);
++		WRITE_ONCE(mdev->lab_scan_trace, true);
++		dev_info(mdev->dev, "rx-trace begin scan seq=%d\n", *seq);
++	}
+ 	ret = mt76_tx_queue_skb_raw(dev, mdev->q_mcu[txq], skb, 0);
+ 	if (mt7925_trace_command(cmd))
+ 		mt7925_trace_mcu(mdev, "post", cmd, *seq, ret, slot);
+diff -ru orig/sys/contrib/dev/mediatek/mt76/mt792x_dma.c work/sys/contrib/dev/mediatek/mt76/mt792x_dma.c
+--- orig/sys/contrib/dev/mediatek/mt76/mt792x_dma.c	2026-11-23 01:24:25.229648550 +0100
++++ work/sys/contrib/dev/mediatek/mt76/mt792x_dma.c	2026-11-23 01:25:00.192144697 +0100
+@@ -45,6 +45,12 @@
+ 	mt76_wr(dev, irq_map->host_irq_enable, 0);
+ 
+ 	intr = mt76_rr(dev, MT_WFDMA0_HOST_INT_STA);
++	if ((intr & (irq_map->rx.wm_complete_mask |
++		     irq_map->rx.wm2_complete_mask |
++		     irq_map->rx.data_complete_mask)) &&
++	    mt7925_lab_rx_log(&dev->mt76))
++		dev_info(dev->mt76.dev, "rx-trace irq raw=%08x mask=%08x\n",
++			 intr, dev->mt76.mmio.irqmask);
+ 	intr &= dev->mt76.mmio.irqmask;
+ 	mt76_wr(dev, MT_WFDMA0_HOST_INT_STA, intr);
+ 

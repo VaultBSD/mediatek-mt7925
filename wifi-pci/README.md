@@ -31,11 +31,17 @@ resources attached; do not force detach or unbind VFIO after this error.
 For MCU diagnostics, also set `MT7925_MCU_TRACE=1`. The lab
 trace records `BAND_CONFIG` and `SCAN_REQ` submission and response,
 including software and hardware ring indices, DMA DONE, and IRQ
-state. It is off in ordinary and attach-only builds.
+state. For each `SCAN_REQ`, it also records up to 256 receive-side
+events: IRQ status and mask, descriptor delivery or discard, packet
+dispatch, MCU response queue or unsolicited event, and scan-work
+completion. It does not log packet payloads and is off in ordinary
+and attach-only builds.
 The traced hardware retest reproduced a scan timeout after TX DMA
 completion and passed checked detach with the duplicate TX worker
 park removed. A command reply alone does not prove scanning worked:
-the scan cache was empty.
+the scan cache was empty on that run. A later RX-traced run received
+both replies and scan-done events, found eight networks, and associated.
+It did not reproduce the timeout and panicked during station removal.
 
 ## FreeBSD RX DMA foundation
 
