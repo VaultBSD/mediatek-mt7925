@@ -24,8 +24,7 @@ mt76_alloc_txwi(struct mt76_dev *dev)
 	if (!txwi)
 		return NULL;
 
-	addr = dma_map_single(dev->dma_dev, txwi, dev->drv->txwi_size,
-			      DMA_TO_DEVICE);
+	addr = mt76_dma_map_to_device(dev->dma_dev, txwi, dev->drv->txwi_size);
 	if (unlikely(dma_mapping_error(dev->dma_dev, addr))) {
 		kfree(txwi);
 		return NULL;
@@ -617,8 +616,7 @@ mt76_dma_tx_queue_skb_raw(struct mt76_dev *dev, struct mt76_queue *q,
 	if (q->queued + 1 >= q->ndesc - 1)
 		goto error;
 
-	addr = dma_map_single(dev->dma_dev, skb->data, skb->len,
-			      DMA_TO_DEVICE);
+	addr = mt76_dma_map_to_device(dev->dma_dev, skb->data, skb->len);
 	if (unlikely(dma_mapping_error(dev->dma_dev, addr)))
 		goto error;
 
@@ -674,7 +672,7 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
 		mt76_insert_hdr_pad(skb);
 
 	len = skb_headlen(skb);
-	addr = dma_map_single(dev->dma_dev, skb->data, len, DMA_TO_DEVICE);
+	addr = mt76_dma_map_to_device(dev->dma_dev, skb->data, len);
 	if (unlikely(dma_mapping_error(dev->dma_dev, addr)))
 		goto free;
 
@@ -687,8 +685,8 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
 		if (n == ARRAY_SIZE(tx_info.buf))
 			goto unmap;
 
-		addr = dma_map_single(dev->dma_dev, iter->data, iter->len,
-				      DMA_TO_DEVICE);
+		addr = mt76_dma_map_to_device(dev->dma_dev, iter->data,
+					      iter->len);
 		if (unlikely(dma_mapping_error(dev->dma_dev, addr)))
 			goto unmap;
 
@@ -705,8 +703,7 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
 	dma_sync_single_for_cpu(dev->dma_dev, t->dma_addr, dev->drv->txwi_size,
 				DMA_TO_DEVICE);
 	ret = dev->drv->tx_prepare_skb(dev, txwi, qid, wcid, sta, &tx_info);
-	dma_sync_single_for_device(dev->dma_dev, t->dma_addr, dev->drv->txwi_size,
-				   DMA_TO_DEVICE);
+	mt76_dma_sync_to_device(dev->dma_dev, t->dma_addr, dev->drv->txwi_size);
 	if (ret < 0)
 		goto unmap;
 
@@ -797,6 +794,41 @@ int mt76_dma_rx_fill(struct mt76_dev *dev, struct mt76_queue *q,
 	return frames;
 }
 
+static void
+mt76_dma_free_desc(struct mt76_dev *dev, struct mt76_queue *q)
+{
+	if (!q || !q->desc)
+		return;
+
+	dma_free_coherent(dev->dma_dev, q->desc_size, q->desc, q->desc_dma);
+	q->desc = NULL;
+	q->desc_dma = 0;
+	q->desc_size = 0;
+	q->ndesc = 0;
+}
+
+void
+mt76_dma_free_descs(struct mt76_dev *dev)
+{
+	int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
+		struct mt76_phy *phy = dev->phys[i];
+
+		if (!phy)
+			continue;
+		for (j = 0; j < ARRAY_SIZE(phy->q_tx); j++)
+			mt76_dma_free_desc(dev, phy->q_tx[j]);
+	}
+	for (i = 0; i < ARRAY_SIZE(dev->phy.q_tx); i++)
+		mt76_dma_free_desc(dev, dev->phy.q_tx[i]);
+	for (i = 0; i < ARRAY_SIZE(dev->q_mcu); i++)
+		mt76_dma_free_desc(dev, dev->q_mcu[i]);
+	mt76_for_each_q_rx(dev, i)
+		mt76_dma_free_desc(dev, &dev->q_rx[i]);
+}
+EXPORT_SYMBOL_GPL(mt76_dma_free_descs);
+
 static int
 mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
 		     int idx, int n_desc, int bufsize,
@@ -826,25 +858,31 @@ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
 	else
 		size = sizeof(struct mt76_desc);
 
-	q->desc = dmam_alloc_coherent(dev->dma_dev, q->ndesc * size,
-				      &q->desc_dma, GFP_KERNEL);
-	if (!q->desc)
+	q->desc_size = (size_t)q->ndesc * size;
+	q->desc = dma_alloc_coherent(dev->dma_dev, q->desc_size,
+				     &q->desc_dma, GFP_KERNEL);
+	if (!q->desc) {
+		q->desc_size = 0;
+		q->ndesc = 0;
 		return -ENOMEM;
+	}
 
 	mt76_dma_queue_magic_cnt_init(dev, q);
 	size = q->ndesc * sizeof(*q->entry);
 	q->entry = devm_kzalloc(dev->dev, size, GFP_KERNEL);
-	if (!q->entry)
-		return -ENOMEM;
+	if (!q->entry) {
+		ret = -ENOMEM;
+		goto err_desc;
+	}
 
 	ret = mt76_create_page_pool(dev, q);
 	if (ret)
-		return ret;
+		goto err_desc;
 
 	mt76_npu_queue_setup(dev, q);
 	ret = mt76_wed_dma_setup(dev, q, false);
 	if (ret)
-		return ret;
+		goto err_desc;
 
 	if (mtk_wed_device_active(&dev->mmio.wed)) {
 		if ((mtk_wed_get_rx_capa(&dev->mmio.wed) && mt76_queue_is_wed_rro(q)) ||
@@ -858,6 +896,10 @@ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
 	mt76_dma_queue_reset(dev, q, !mt76_queue_is_emi(q));
 
 	return 0;
+
+err_desc:
+	mt76_dma_free_desc(dev, q);
+	return ret;
 }
 
 static void
@@ -1198,6 +1240,7 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
 
 	mt76_free_pending_txwi(dev);
 	mt76_free_pending_rxwi(dev);
+	mt76_dma_free_descs(dev);
 	free_netdev(dev->napi_dev);
 	free_netdev(dev->tx_napi_dev);
 }

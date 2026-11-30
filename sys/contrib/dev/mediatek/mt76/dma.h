@@ -211,4 +211,30 @@ static inline void *mt76_priv(struct net_device *dev)
 	return *priv;
 }
 
+static inline dma_addr_t
+mt76_dma_map_to_device(struct device *dev, void *ptr, size_t size)
+{
+#if defined(__FreeBSD__)
+	dma_addr_t addr;
+
+	addr = dma_map_single_attrs(dev, ptr, size, DMA_TO_DEVICE,
+				    DMA_ATTR_SKIP_CPU_SYNC);
+	if (!dma_mapping_error(dev, addr))
+		linuxkpi_dma_sync(dev, addr, size, BUS_DMASYNC_PREWRITE);
+	return addr;
+#else
+	return dma_map_single(dev, ptr, size, DMA_TO_DEVICE);
+#endif
+}
+
+static inline void
+mt76_dma_sync_to_device(struct device *dev, dma_addr_t addr, size_t size)
+{
+#if defined(__FreeBSD__)
+	linuxkpi_dma_sync(dev, addr, size, BUS_DMASYNC_PREWRITE);
+#else
+	dma_sync_single_for_device(dev, addr, size, DMA_TO_DEVICE);
+#endif
+}
+
 #endif

@@ -268,6 +268,7 @@ struct mt76_queue {
 	u32 wed_regs;
 
 	dma_addr_t desc_dma;
+	size_t desc_size;
 	struct sk_buff *rx_head;
 	struct page_pool *page_pool;
 };
@@ -2016,6 +2017,7 @@ struct mt76_txwi_cache *mt76_rx_token_release(struct mt76_dev *dev, int token);
 int mt76_rx_token_consume(struct mt76_dev *dev, void *ptr,
 			  struct mt76_txwi_cache *r, dma_addr_t phys);
 int mt76_create_page_pool(struct mt76_dev *dev, struct mt76_queue *q);
+void mt76_dma_free_descs(struct mt76_dev *dev);
 static inline void mt76_put_page_pool_buf(void *buf, bool allow_direct)
 {
 	struct page *page = virt_to_head_page(buf);
