@@ -321,6 +321,13 @@ void mt792x_pm_wake_work(struct work_struct *work)
 
 	dev = (struct mt792x_dev *)container_of(work, struct mt792x_dev,
 						pm.wake_work);
+#if defined(__FreeBSD__)
+	if (READ_ONCE(dev->dma_paused) ||
+	    test_bit(MT76_REMOVED, &dev->mphy.state)) {
+		wake_up(&dev->pm.wait);
+		return;
+	}
+#endif
 	mphy = dev->phy.mt76;
 
 	if (!mt792x_mcu_drv_pmctrl(dev)) {
@@ -356,6 +363,11 @@ void mt792x_pm_power_save_work(struct work_struct *work)
 
 	dev = (struct mt792x_dev *)container_of(work, struct mt792x_dev,
 						pm.ps_work.work);
+#if defined(__FreeBSD__)
+	if (READ_ONCE(dev->dma_paused) ||
+	    test_bit(MT76_REMOVED, &dev->mphy.state))
+		return;
+#endif
 	mphy = dev->phy.mt76;
 
 	delta = dev->pm.idle_timeout;

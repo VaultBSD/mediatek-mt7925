@@ -97,7 +97,20 @@ void mt792x_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,
 		link_id = u32_get_bits(info->control.flags,
 				       IEEE80211_TX_CTRL_MLO_LINK);
 		sta = (struct mt792x_sta *)control->sta->drv_priv;
+#if defined(__FreeBSD__)
+		/* FreeBSD can still have TX queued for a station not in the driver. */
+		if (!sta->vif) {
+			ieee80211_free_txskb(hw, skb);
+			return;
+		}
+#endif
 		mlink = mt792x_sta_to_link(sta, link_id);
+#if defined(__FreeBSD__)
+		if (!mlink || !mlink->sta) {
+			ieee80211_free_txskb(hw, skb);
+			return;
+		}
+#endif
 		wcid = &mlink->wcid;
 	}
 

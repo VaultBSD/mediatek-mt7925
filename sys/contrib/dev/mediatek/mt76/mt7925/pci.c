@@ -29,7 +29,29 @@ MODULE_PARM_DESC(disable_aspm, "disable PCI ASPM support");
 
 static int mt7925e_init_reset(struct mt792x_dev *dev)
 {
+#if defined(__FreeBSD__)
+	int i, err;
+
+	err = mt7925e_dma_pause(dev);
+	if (err)
+		return err;
+
+	err = mt792x_wpdma_reset(dev, true);
+	if (err)
+		return err;
+
+	mt76_for_each_q_rx(&dev->mt76, i)
+		napi_enable(&dev->mt76.napi[i]);
+	napi_enable(&dev->mt76.tx_napi);
+	clear_bit(MT76_RESET, &dev->mphy.state);
+	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
+	WRITE_ONCE(dev->dma_paused, false);
+	mt76_worker_enable(&dev->mt76.tx_worker);
+	mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0xff);
+	return 0;
+#else
 	return mt792x_wpdma_reset(dev, true);
+#endif
 }
 
 static void mt7925e_unregister_device(struct mt792x_dev *dev)
@@ -286,7 +308,11 @@ static int mt7925_dma_init(struct mt792x_dev *dev)
 			  mt792x_poll_tx);
 	napi_enable(&dev->mt76.tx_napi);
 
+#if defined(__FreeBSD__)
+	return 0;
+#else
 	return mt792x_dma_enable(dev);
+#endif
 }
 
 static int mt7925_pci_probe(struct pci_dev *pdev,
@@ -341,6 +367,11 @@ static int mt7925_pci_probe(struct pci_dev *pdev,
 	if (ret)
 		return ret;
 
+#if defined(__FreeBSD__)
+	pci_clear_master(pdev);
+	if (!pcie_wait_for_pending_transactions(pdev->dev.bsddev, 100))
+		return -ETIMEDOUT;
+#endif
 	ret = pcim_iomap_regions(pdev, BIT(0), pci_name(pdev));
 	if (ret)
 		return ret;
@@ -350,7 +381,9 @@ static int mt7925_pci_probe(struct pci_dev *pdev,
 		cmd |= PCI_COMMAND_MEMORY;
 		pci_write_config_word(pdev, PCI_COMMAND, cmd);
 	}
+#if !defined(__FreeBSD__)
 	pci_set_master(pdev);
+#endif
 
 	ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_ALL_TYPES);
 	if (ret < 0)
@@ -425,7 +458,9 @@ static int mt7925_pci_probe(struct pci_dev *pdev,
 
 	mt76_wr(dev, irq_map.host_irq_enable, 0);
 
+#if !defined(__FreeBSD__)
 	mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0xff);
+#endif
 
 	ret = devm_request_irq(mdev->dev, pdev->irq, mt792x_irq_handler,
 			       IRQF_SHARED, KBUILD_MODNAME, dev);
@@ -434,16 +469,40 @@ static int mt7925_pci_probe(struct pci_dev *pdev,
 
 	ret = mt7925_dma_init(dev);
 	if (ret)
-		goto err_free_irq;
+		goto err_free_dma;
 
+#if defined(__FreeBSD__)
+	ret = mt7925_prepare_device(dev);
+	if (ret)
+		goto err_free_dma;
+
+	/* Never return an attach error after granting the device DMA access. */
+	pci_set_master(pdev);
+	ret = mt792x_dma_enable(dev);
+	if (!ret) {
+		mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0xff);
+		schedule_work(&dev->init_work);
+	} else {
+		int error = mt7925e_abort_init(dev);
+
+		dev_err(mdev->dev,
+			"DMA enable failed (%d), DMA stop %d; device offline until detach\n",
+			ret, error);
+	}
+#else
 	ret = mt7925_register_device(dev);
 	if (ret)
-		goto err_free_irq;
+		goto err_free_dma;
+#endif
 
 	return 0;
 
-err_free_irq:
+err_free_dma:
 	devm_free_irq(&pdev->dev, pdev->irq, dev);
+#if defined(__FreeBSD__)
+	tasklet_kill(&mdev->irq_tasklet);
+	mt76_dma_cleanup(mdev);
+#endif
 err_free_dev:
 	mt76_free_device(&dev->mt76);
 err_free_pci_vec:

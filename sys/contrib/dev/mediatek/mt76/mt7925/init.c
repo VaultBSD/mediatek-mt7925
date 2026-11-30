@@ -132,7 +132,9 @@ static int mt7925_init_hardware(struct mt792x_dev *dev)
 		if (!ret)
 			break;
 
-		mt792x_init_reset(dev);
+		ret = mt792x_init_reset(dev);
+		if (ret)
+			return ret;
 	}
 
 	if (i == MT792x_MCU_INIT_RETRY_COUNT) {
@@ -151,7 +153,7 @@ static void mt7925_init_work(struct work_struct *work)
 
 	ret = mt7925_init_hardware(dev);
 	if (ret)
-		return;
+		goto failed;
 
 	mt76_set_stream_caps(&dev->mphy, true);
 	mt7925_set_stream_he_eht_caps(&dev->phy);
@@ -160,21 +162,21 @@ static void mt7925_init_work(struct work_struct *work)
 	ret = mt7925_init_mlo_caps(&dev->phy);
 	if (ret) {
 		dev_err(dev->mt76.dev, "MLO init failed\n");
-		return;
+		goto failed;
 	}
 
 	ret = mt76_register_device(&dev->mt76, true, mt76_rates,
 				   ARRAY_SIZE(mt76_rates));
 	if (ret) {
 		dev_err(dev->mt76.dev, "register device failed\n");
-		return;
+		goto failed;
 	}
 
 #if !defined(__FreeBSD__) || defined(CONFIG_MT7925_DEBUGFS)
 	ret = mt7925_init_debugfs(dev);
 	if (ret) {
 		dev_err(dev->mt76.dev, "register debugfs failed\n");
-		return;
+		goto failed;
 	}
 #endif
 
@@ -182,23 +184,35 @@ static void mt7925_init_work(struct work_struct *work)
 	ret = mt7925_thermal_init(&dev->phy);
 	if (ret) {
 		dev_err(dev->mt76.dev, "thermal init failed\n");
-		return;
+		goto failed;
 	}
 #endif
 
 	ret = mt7925_mcu_set_thermal_protect(dev);
 	if (ret) {
 		dev_err(dev->mt76.dev, "thermal protection enable failed\n");
-		return;
+		goto failed;
 	}
 
 	/* we support chip reset now */
 	dev->hw_init_done = true;
 
 	mt7925_mcu_set_deep_sleep(dev, dev->pm.ds_enable);
+	return;
+
+failed:
+#if defined(__FreeBSD__)
+	if (mt76_is_mmio(&dev->mt76)) {
+		int error = mt7925e_abort_init(dev);
+
+		dev_err(dev->mt76.dev,
+			"initialization failed (%d), DMA stop %d; device offline until detach\n",
+			ret, error);
+	}
+#endif
 }
 
-int mt7925_register_device(struct mt792x_dev *dev)
+int mt7925_prepare_device(struct mt792x_dev *dev)
 {
 	struct ieee80211_hw *hw = mt76_hw(dev);
 	int ret;
@@ -280,7 +294,16 @@ int mt7925_register_device(struct mt792x_dev *dev)
 	dev->mphy.hw->wiphy->available_antennas_rx = dev->mphy.chainmask;
 	dev->mphy.hw->wiphy->available_antennas_tx = dev->mphy.chainmask;
 
-	queue_work(system_percpu_wq, &dev->init_work);
+	return 0;
+}
+
+int mt7925_register_device(struct mt792x_dev *dev)
+{
+	int ret = mt7925_prepare_device(dev);
+
+	if (ret)
+		return ret;
+	schedule_work(&dev->init_work);
 
 	return 0;
 }

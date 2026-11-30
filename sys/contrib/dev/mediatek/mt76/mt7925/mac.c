@@ -1327,6 +1327,11 @@ void mt7925_mac_reset_work(struct work_struct *work)
 		ieee80211_scan_completed(dev->mphy.hw, &info);
 	}
 
+#if defined(__FreeBSD__)
+	if (mt76_is_mmio(&dev->mt76) &&
+	    (ret || test_bit(MT76_REMOVED, &dev->mphy.state)))
+		return;
+#endif
 	dev->hw_full_reset = false;
 	pm->suspended = false;
 	ieee80211_wake_queues(hw);

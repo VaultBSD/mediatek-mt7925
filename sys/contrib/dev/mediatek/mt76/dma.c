@@ -1434,9 +1434,11 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
 
 #if !defined(__FreeBSD__)
 	mt76_worker_disable(&dev->tx_worker);
-	napi_disable(&dev->tx_napi);
+	if (dev->tx_napi.dev)
+		napi_disable(&dev->tx_napi);
 #endif
-	netif_napi_del(&dev->tx_napi);
+	if (dev->tx_napi.dev)
+		netif_napi_del(&dev->tx_napi);
 
 	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
 		struct mt76_phy *phy = dev->phys[i];
@@ -1459,7 +1461,8 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
 		    mt76_queue_is_wed_rro(q))
 			continue;
 
-		netif_napi_del(&dev->napi[i]);
+		if (dev->napi[i].dev)
+			netif_napi_del(&dev->napi[i]);
 		mt76_dma_rx_cleanup(dev, q);
 
 		if (q->page_pool)
@@ -1475,16 +1478,29 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
 	mt76_free_pending_txwi(dev);
 	mt76_free_pending_rxwi(dev);
 	mt76_dma_free_descs(dev);
-	free_netdev(dev->napi_dev);
-	free_netdev(dev->tx_napi_dev);
+	if (dev->napi_dev) {
+		free_netdev(dev->napi_dev);
+		dev->napi_dev = NULL;
+	}
+	if (dev->tx_napi_dev) {
+		free_netdev(dev->tx_napi_dev);
+		dev->tx_napi_dev = NULL;
+	}
 }
 #if defined(__FreeBSD__)
 EXPORT_SYMBOL_GPL(mt76_dma_cleanup_paused);
 
 void mt76_dma_cleanup(struct mt76_dev *dev)
 {
+	int i;
+
 	mt76_worker_disable(&dev->tx_worker);
-	napi_disable(&dev->tx_napi);
+	mt76_for_each_q_rx(dev, i) {
+		if (dev->napi[i].dev)
+			napi_disable(&dev->napi[i]);
+	}
+	if (dev->tx_napi.dev)
+		napi_disable(&dev->tx_napi);
 	mt76_dma_cleanup_paused(dev);
 }
 #endif
