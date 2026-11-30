@@ -237,6 +237,8 @@ struct mt76_queue_regs {
 	u32 dma_idx;
 } __packed __aligned(4);
 
+struct mt7925_rx_ring;
+
 struct mt76_queue {
 	struct mt76_queue_regs __iomem *regs;
 
@@ -271,6 +273,11 @@ struct mt76_queue {
 	size_t desc_size;
 	struct sk_buff *rx_head;
 	struct page_pool *page_pool;
+#if defined(__FreeBSD__)
+	struct mt7925_rx_ring *native_rx;
+	struct mt7925_rx_ring *mcu_stage;
+	bool rx_discard;
+#endif
 };
 
 struct mt76_mcu_ops {
@@ -2018,6 +2025,11 @@ int mt76_rx_token_consume(struct mt76_dev *dev, void *ptr,
 			  struct mt76_txwi_cache *r, dma_addr_t phys);
 int mt76_create_page_pool(struct mt76_dev *dev, struct mt76_queue *q);
 void mt76_dma_free_descs(struct mt76_dev *dev);
+#if defined(__FreeBSD__)
+int mt76_dma_mcu_stage_alloc(struct mt76_dev *dev, enum mt76_mcuq_id qid,
+			     unsigned int size);
+void mt76_dma_cleanup_paused(struct mt76_dev *dev);
+#endif
 static inline void mt76_put_page_pool_buf(void *buf, bool allow_direct)
 {
 	struct page *page = virt_to_head_page(buf);
@@ -2026,6 +2038,7 @@ static inline void mt76_put_page_pool_buf(void *buf, bool allow_direct)
 				allow_direct);
 }
 
+#if !defined(__FreeBSD__)
 static inline void *
 mt76_get_page_pool_buf(struct mt76_queue *q, u32 *offset, u32 size)
 {
@@ -2042,6 +2055,7 @@ mt76_get_page_pool_buf(struct mt76_queue *q, u32 *offset, u32 size)
 	return (void *)((uintptr_t)page_address(page) + *offset);
 #endif
 }
+#endif
 
 static inline void mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked)
 {

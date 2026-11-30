@@ -222,6 +222,9 @@ struct mt792x_dev {
 	};
 
 	struct mac_address macaddr_list[8];
+#if defined(__FreeBSD__)
+	bool dma_paused;
+#endif
 
 	const struct mt76_bus_ops *bus_ops;
 	struct mt792x_phy phy;

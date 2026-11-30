@@ -10,6 +10,10 @@
 #endif
 #include "mt76.h"
 #include "dma.h"
+#if defined(__FreeBSD__)
+#include "mt76_connac.h"
+#include "rx_dma.h"
+#endif
 
 static struct mt76_txwi_cache *
 mt76_alloc_txwi(struct mt76_dev *dev)
@@ -422,6 +426,17 @@ mt76_dma_tx_cleanup(struct mt76_dev *dev, struct mt76_queue *q, bool flush)
 		last = Q_READ(q, dma_idx);
 
 	while (q->queued > 0 && q->tail != last) {
+#if defined(__FreeBSD__)
+		if (q->mcu_stage && q->entry[q->tail].skip_buf0) {
+			struct mt7925_rx_buf *b = &q->mcu_stage->slots[q->tail];
+
+			if (b->device_owned) {
+				bus_dmamap_sync(b->dma->tag, b->map,
+						BUS_DMASYNC_POSTWRITE);
+				b->device_owned = false;
+			}
+		}
+#endif
 		mt76_dma_tx_cleanup_idx(dev, q, q->tail, &entry);
 		mt76_npu_txdesc_cleanup(q, q->tail);
 		mt76_queue_tx_complete(dev, q, &entry);
@@ -616,6 +631,26 @@ mt76_dma_tx_queue_skb_raw(struct mt76_dev *dev, struct mt76_queue *q,
 	if (q->queued + 1 >= q->ndesc - 1)
 		goto error;
 
+#if defined(__FreeBSD__)
+	if (q->mcu_stage && skb->len > 0 && skb->len <= q->mcu_stage->dma.size &&
+	    !skb_is_nonlinear(skb)) {
+		struct mt7925_rx_buf *b;
+
+		spin_lock_bh(&q->lock);
+		b = &q->mcu_stage->slots[q->head];
+		if (q->queued + 1 >= q->ndesc - 1 || b->device_owned) {
+			spin_unlock_bh(&q->lock);
+			goto error;
+		}
+		memcpy(b->data, skb->data, skb->len);
+		bus_dmamap_sync(b->dma->tag, b->map, BUS_DMASYNC_PREWRITE);
+		b->device_owned = true;
+		buf.addr = b->addr;
+		buf.len = skb->len;
+		buf.skip_unmap = true;
+		goto post;
+	}
+#endif
 	addr = mt76_dma_map_to_device(dev->dma_dev, skb->data, skb->len);
 	if (unlikely(dma_mapping_error(dev->dma_dev, addr)))
 		goto error;
@@ -624,6 +659,9 @@ mt76_dma_tx_queue_skb_raw(struct mt76_dev *dev, struct mt76_queue *q,
 	buf.len = skb->len;
 
 	spin_lock_bh(&q->lock);
+#if defined(__FreeBSD__)
+post:
+#endif
 	mt76_dma_add_buf(dev, q, &buf, 1, tx_info, skb, NULL);
 	mt76_dma_kick_queue(dev, q);
 	spin_unlock_bh(&q->lock);
@@ -754,6 +792,17 @@ mt76_dma_rx_fill_buf(struct mt76_dev *dev, struct mt76_queue *q,
 	while (q->queued < q->ndesc - 1) {
 		struct mt76_queue_buf qbuf = {};
 		void *buf = NULL;
+#if defined(__FreeBSD__)
+		struct mt7925_rx_buf *slot;
+
+		if (!q->native_rx)
+			break;
+		slot = &q->native_rx->slots[q->head];
+		if (mt7925_rx_buf_post(slot))
+			break;
+		qbuf.addr = slot->addr + q->buf_offset;
+		buf = slot->data;
+#else
 		int offset;
 
 		if (mt76_queue_is_wed_rro_ind(q) ||
@@ -767,10 +816,15 @@ mt76_dma_rx_fill_buf(struct mt76_dev *dev, struct mt76_queue *q,
 		qbuf.addr = page_pool_get_dma_addr(virt_to_head_page(buf)) +
 			    offset + q->buf_offset;
 done:
+#endif
 		qbuf.len = len - q->buf_offset;
 		qbuf.skip_unmap = false;
 		if (mt76_dma_add_rx_buf(dev, q, &qbuf, buf) < 0) {
+#if defined(__FreeBSD__)
+			mt7925_rx_buf_complete(slot);
+#else
 			mt76_put_page_pool_buf(buf, allow_direct);
+#endif
 			break;
 		}
 		frames++;
@@ -794,10 +848,82 @@ int mt76_dma_rx_fill(struct mt76_dev *dev, struct mt76_queue *q,
 	return frames;
 }
 
+#if defined(__FreeBSD__)
+static void
+mt76_native_ring_destroy(struct mt7925_rx_ring *ring)
+{
+	if (!ring)
+		return;
+
+	mt7925_rx_ring_reclaim(ring, true);
+	mt7925_rx_ring_destroy(ring);
+	kfree(ring->slots);
+	kfree(ring);
+}
+
+static int
+mt76_native_ring_alloc(struct mt76_dev *dev, struct mt76_queue *q,
+		       struct mt7925_rx_ring **out, unsigned int size)
+{
+	struct mt7925_rx_ring *ring;
+	struct mt7925_rx_buf *slots;
+	int error;
+
+	if (!is_mt7925(dev) || q->flags || !mt76_is_mmio(dev))
+		return -EOPNOTSUPP;
+	if (q->buf_offset >= SKB_WITH_OVERHEAD(size))
+		return -EINVAL;
+	ring = kzalloc(sizeof(*ring), GFP_KERNEL);
+	slots = kcalloc(q->ndesc, sizeof(*slots), GFP_KERNEL);
+	if (!ring || !slots) {
+		kfree(slots);
+		kfree(ring);
+		return -ENOMEM;
+	}
+	error = mt7925_rx_ring_init(ring, bus_get_dma_tag(dev->dma_dev->bsddev),
+				    slots, q->ndesc, size);
+	if (error) {
+		kfree(slots);
+		kfree(ring);
+		return -error;
+	}
+	*out = ring;
+	return 0;
+}
+
+int
+mt76_dma_mcu_stage_alloc(struct mt76_dev *dev, enum mt76_mcuq_id qid,
+			 unsigned int size)
+{
+	struct mt76_queue *q = dev->q_mcu[qid];
+
+	if (!q || !q->ndesc)
+		return -EINVAL;
+
+	return mt76_native_ring_alloc(dev, q, &q->mcu_stage, size);
+}
+EXPORT_SYMBOL_GPL(mt76_dma_mcu_stage_alloc);
+#endif
+
 static void
 mt76_dma_free_desc(struct mt76_dev *dev, struct mt76_queue *q)
 {
-	if (!q || !q->desc)
+	if (!q)
+		return;
+
+#if defined(__FreeBSD__)
+	if (q->native_rx) {
+		mt76_native_ring_destroy(q->native_rx);
+		q->native_rx = NULL;
+	}
+	if (q->mcu_stage) {
+		mt76_native_ring_destroy(q->mcu_stage);
+		q->mcu_stage = NULL;
+	}
+	kfree(q->entry);
+	q->entry = NULL;
+#endif
+	if (!q->desc)
 		return;
 
 	dma_free_coherent(dev->dma_dev, q->desc_size, q->desc, q->desc_dma);
@@ -849,6 +975,10 @@ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
 	q->hw_idx = idx;
 	q->dev = dev;
 
+#if defined(__FreeBSD__)
+	if (q->flags)
+		return -EOPNOTSUPP;
+#endif
 	if (mt76_queue_is_wed_rro_ind(q))
 		size = sizeof(struct mt76_wed_rro_desc);
 	else if (mt76_queue_is_npu_tx(q))
@@ -868,14 +998,23 @@ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
 	}
 
 	mt76_dma_queue_magic_cnt_init(dev, q);
+#if defined(__FreeBSD__)
+	q->entry = kcalloc(q->ndesc, sizeof(*q->entry), GFP_KERNEL);
+#else
 	size = q->ndesc * sizeof(*q->entry);
 	q->entry = devm_kzalloc(dev->dev, size, GFP_KERNEL);
+#endif
 	if (!q->entry) {
 		ret = -ENOMEM;
 		goto err_desc;
 	}
 
+#if defined(__FreeBSD__)
+	ret = mt76_queue_is_rx(dev, q) ?
+	    mt76_native_ring_alloc(dev, q, &q->native_rx, q->buf_size) : 0;
+#else
 	ret = mt76_create_page_pool(dev, q);
+#endif
 	if (ret)
 		goto err_desc;
 
@@ -911,6 +1050,18 @@ mt76_dma_rx_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
 	if (!q->ndesc)
 		return;
 
+#if defined(__FreeBSD__)
+	if (q->native_rx) {
+		spin_lock_bh(&q->lock);
+		mt7925_rx_ring_reclaim(q->native_rx, true);
+		q->queued = 0;
+		dev_kfree_skb(q->rx_head);
+		q->rx_head = NULL;
+		q->rx_discard = false;
+		spin_unlock_bh(&q->lock);
+		return;
+	}
+#endif
 	if (mt76_queue_is_npu(q)) {
 		mt76_npu_queue_cleanup(dev, q);
 		return;
@@ -945,6 +1096,14 @@ mt76_dma_rx_reset(struct mt76_dev *dev, enum mt76_rxq_id qid)
 	if (!q->ndesc)
 		return;
 
+#if defined(__FreeBSD__)
+	if (q->native_rx) {
+		mt76_dma_rx_cleanup(dev, q);
+		mt76_dma_queue_reset(dev, q, true);
+		mt76_dma_rx_fill(dev, q, false);
+		return;
+	}
+#endif
 	if (!mt76_queue_is_wed_rro_ind(q) &&
 	    !mt76_queue_is_wed_rro_rxdmad_c(q) && !mt76_queue_is_npu(q)) {
 		int i;
@@ -1003,6 +1162,70 @@ mt76_add_fragment(struct mt76_dev *dev, struct mt76_queue *q, void *data,
 		dev_kfree_skb(skb);
 }
 
+#if defined(__FreeBSD__)
+static int
+mt76_native_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
+{
+	int done = 0;
+
+	while (done < budget && q->queued) {
+		struct mt76_desc *desc = &q->desc[q->tail];
+		struct mt7925_rx_buf *slot = &q->native_rx->slots[q->tail];
+		u32 ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
+		bool last = ctrl & MT_DMA_CTL_LAST_SEC0;
+		unsigned int len = FIELD_GET(MT_DMA_CTL_SD_LEN0, ctrl);
+		struct sk_buff *skb = q->rx_head;
+		bool drop;
+		u32 info;
+		void *data;
+
+		if (mt7925_rx_ring_complete(q->native_rx, q->tail,
+					    ctrl & MT_DMA_CTL_DMA_DONE))
+			break;
+		rmb();
+		info = le32_to_cpu(READ_ONCE(desc->info));
+		mt76_dma_should_drop_buf(&drop, ctrl,
+					 le32_to_cpu(READ_ONCE(desc->buf1)), info);
+		q->entry[q->tail].buf = NULL;
+		q->tail = (q->tail + 1) % q->ndesc;
+		q->queued--;
+		done++;
+
+		if (drop || q->rx_discard || len == 0 ||
+		    len > SKB_WITH_OVERHEAD(q->buf_size) - q->buf_offset)
+			goto discard;
+		data = (u8 *)slot->data + q->buf_offset;
+		if (!skb) {
+			if (last && dev->drv->rx_check &&
+			    !dev->drv->rx_check(dev, data, len))
+				goto discard;
+			/* Bound linear assembly of split packets. */
+			skb = alloc_skb(last ? len : 16384, GFP_ATOMIC);
+			if (!skb)
+				goto discard;
+			*(u32 *)skb->cb = info;
+		}
+		if (len > skb_tailroom(skb))
+			goto discard;
+		skb_put_data(skb, data, len);
+		if (last) {
+			q->rx_head = NULL;
+			dev->drv->rx_skb(dev, q - dev->q_rx, skb, &info);
+		} else {
+			q->rx_head = skb;
+		}
+		continue;
+
+discard:
+		dev_kfree_skb(skb);
+		q->rx_head = NULL;
+		q->rx_discard = !last;
+	}
+	mt76_dma_rx_fill(dev, q, true);
+	return done;
+}
+#endif
+
 static int
 mt76_dma_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
 {
@@ -1013,6 +1236,10 @@ mt76_dma_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
 	bool allow_direct = !mt76_queue_is_wed_rx(q);
 	bool more;
 
+#if defined(__FreeBSD__)
+	if (q->native_rx)
+		return mt76_native_rx_process(dev, q, budget);
+#endif
 	if ((q->flags & MT_QFLAG_WED_RRO_EN) ||
 	    (IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) &&
 	     mt76_queue_is_wed_tx_free(q))) {
@@ -1197,12 +1424,18 @@ void mt76_dma_attach(struct mt76_dev *dev)
 }
 EXPORT_SYMBOL_GPL(mt76_dma_attach);
 
+#if defined(__FreeBSD__)
+void mt76_dma_cleanup_paused(struct mt76_dev *dev)
+#else
 void mt76_dma_cleanup(struct mt76_dev *dev)
+#endif
 {
 	int i;
 
+#if !defined(__FreeBSD__)
 	mt76_worker_disable(&dev->tx_worker);
 	napi_disable(&dev->tx_napi);
+#endif
 	netif_napi_del(&dev->tx_napi);
 
 	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
@@ -1229,7 +1462,8 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
 		netif_napi_del(&dev->napi[i]);
 		mt76_dma_rx_cleanup(dev, q);
 
-		page_pool_destroy(q->page_pool);
+		if (q->page_pool)
+			page_pool_destroy(q->page_pool);
 	}
 
 	if (mtk_wed_device_active(&dev->mmio.wed))
@@ -1244,4 +1478,14 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
 	free_netdev(dev->napi_dev);
 	free_netdev(dev->tx_napi_dev);
 }
+#if defined(__FreeBSD__)
+EXPORT_SYMBOL_GPL(mt76_dma_cleanup_paused);
+
+void mt76_dma_cleanup(struct mt76_dev *dev)
+{
+	mt76_worker_disable(&dev->tx_worker);
+	napi_disable(&dev->tx_napi);
+	mt76_dma_cleanup_paused(dev);
+}
+#endif
 EXPORT_SYMBOL_GPL(mt76_dma_cleanup);

@@ -67,11 +67,66 @@ void mt7925_tx_token_put(struct mt792x_dev *dev)
 	idr_destroy(&dev->mt76.token);
 }
 
+#if defined(__FreeBSD__)
+int
+mt7925e_dma_pause(struct mt792x_dev *dev)
+{
+	unsigned long flags;
+	int i, error;
+
+	error = __mt792xe_mcu_drv_pmctrl(dev);
+	if (!READ_ONCE(dev->dma_paused)) {
+		/* Close IRQ admission while allowing queued tasklets to drain. */
+		spin_lock_irqsave(&dev->mt76.mmio.irq_lock, flags);
+		WRITE_ONCE(dev->dma_paused, true);
+		mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0);
+		spin_unlock_irqrestore(&dev->mt76.mmio.irq_lock, flags);
+
+		set_bit(MT76_RESET, &dev->mphy.state);
+		set_bit(MT76_MCU_RESET, &dev->mphy.state);
+		wake_up(&dev->mt76.mcu.wait);
+		tasklet_kill(&dev->mt76.irq_tasklet);
+		mt76_worker_disable(&dev->mt76.tx_worker);
+		mt76_for_each_q_rx(&dev->mt76, i)
+			napi_disable(&dev->mt76.napi[i]);
+		napi_disable(&dev->mt76.tx_napi);
+		mt76_wr(dev, dev->irq_map->host_irq_enable, 0);
+	}
+	if (error)
+		return error;
+	return mt792x_dma_disable(dev, false);
+}
+
+int
+mt7925e_abort_init(struct mt792x_dev *dev)
+{
+	int error;
+
+	dev->hw_full_reset = true;
+	if (test_bit(MT76_STATE_REGISTERED, &dev->mphy.state))
+		ieee80211_stop_queues(dev->mt76.hw);
+	mutex_lock(&dev->mt76.mutex);
+	error = mt7925e_dma_pause(dev);
+	mutex_unlock(&dev->mt76.mutex);
+	return error;
+}
+#endif
+
 int mt7925e_mac_reset(struct mt792x_dev *dev)
 {
+#if !defined(__FreeBSD__)
 	const struct mt792x_irq_map *irq_map = dev->irq_map;
+#endif
 	int i, err;
 
+#if defined(__FreeBSD__)
+	if (test_bit(MT76_REMOVED, &dev->mphy.state))
+		return -ENODEV;
+	err = mt7925e_dma_pause(dev);
+	if (err)
+		return err;
+	skb_queue_purge(&dev->mt76.mcu.res_q);
+#else
 	mt792xe_mcu_drv_pmctrl(dev);
 
 	mt76_connac_free_pending_tx_skbs(&dev->pm, NULL);
@@ -95,16 +150,26 @@ int mt7925e_mac_reset(struct mt792x_dev *dev)
 		napi_disable(&dev->mt76.napi[MT_RXQ_MCU_WA]);
 	if (irq_map->tx.all_complete_mask)
 		napi_disable(&dev->mt76.tx_napi);
+#endif
 
 	mt7925_tx_token_put(dev);
 	idr_init(&dev->mt76.token);
 
+#if defined(__FreeBSD__)
+	err = mt792x_wpdma_reset(dev, true);
+	if (err)
+		return err;
+#else
 	mt792x_wpdma_reset(dev, true);
+#endif
 
 	mt76_for_each_q_rx(&dev->mt76, i) {
 		napi_enable(&dev->mt76.napi[i]);
 	}
 	napi_enable(&dev->mt76.tx_napi);
+#if defined(__FreeBSD__)
+	WRITE_ONCE(dev->dma_paused, false);
+#endif
 
 	local_bh_disable();
 	mt76_for_each_q_rx(&dev->mt76, i) {

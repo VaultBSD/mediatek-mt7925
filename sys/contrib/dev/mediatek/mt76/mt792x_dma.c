@@ -14,17 +14,28 @@
 irqreturn_t mt792x_irq_handler(int irq, void *dev_instance)
 {
 	struct mt792x_dev *dev = dev_instance;
+	irqreturn_t ret = IRQ_NONE;
+#if defined(__FreeBSD__)
+	unsigned long flags;
 
+	spin_lock_irqsave(&dev->mt76.mmio.irq_lock, flags);
+	if (READ_ONCE(dev->dma_paused))
+		goto out;
+#endif
 	if (test_bit(MT76_REMOVED, &dev->mt76.phy.state))
-		return IRQ_NONE;
+		goto out;
+
 	mt76_wr(dev, dev->irq_map->host_irq_enable, 0);
 
-	if (!test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state))
-		return IRQ_NONE;
-
-	tasklet_schedule(&dev->mt76.irq_tasklet);
-
-	return IRQ_HANDLED;
+	if (test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state)) {
+		tasklet_schedule(&dev->mt76.irq_tasklet);
+		ret = IRQ_HANDLED;
+	}
+out:
+#if defined(__FreeBSD__)
+	spin_unlock_irqrestore(&dev->mt76.mmio.irq_lock, flags);
+#endif
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mt792x_irq_handler);
 
@@ -33,6 +44,11 @@ void mt792x_irq_tasklet(unsigned long data)
 	struct mt792x_dev *dev = (struct mt792x_dev *)data;
 	const struct mt792x_irq_map *irq_map = dev->irq_map;
 	u32 intr, mask = 0;
+
+#if defined(__FreeBSD__)
+	if (READ_ONCE(dev->dma_paused))
+		return;
+#endif
 
 	mt76_wr(dev, irq_map->host_irq_enable, 0);
 
@@ -194,6 +210,10 @@ mt792x_dma_reset(struct mt792x_dev *dev, bool force)
 
 	mt76_tx_status_check(&dev->mt76, true);
 
+#if defined(__FreeBSD__)
+	if (is_mt7925(&dev->mt76))
+		return 0;
+#endif
 	return mt792x_dma_enable(dev);
 }
 
@@ -201,6 +221,13 @@ int mt792x_wpdma_reset(struct mt792x_dev *dev, bool force)
 {
 	int i, err;
 
+#if defined(__FreeBSD__)
+	if (is_mt7925(&dev->mt76)) {
+		err = mt792x_dma_disable(dev, false);
+		if (err)
+			return err;
+	}
+#endif
 	/* clean up hw queues */
 	for (i = 0; i < ARRAY_SIZE(dev->mt76.phy.q_tx); i++)
 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[i], true);
@@ -223,6 +250,10 @@ int mt792x_wpdma_reset(struct mt792x_dev *dev, bool force)
 	mt76_for_each_q_rx(&dev->mt76, i)
 		mt76_queue_rx_reset(dev, i);
 
+#if defined(__FreeBSD__)
+	if (is_mt7925(&dev->mt76))
+		return mt792x_dma_enable(dev);
+#endif
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mt792x_wpdma_reset);
@@ -231,6 +262,11 @@ int mt792x_wpdma_reinit_cond(struct mt792x_dev *dev)
 {
 	struct mt76_connac_pm *pm = &dev->pm;
 	int err;
+
+#if defined(__FreeBSD__)
+	if (READ_ONCE(dev->dma_paused))
+		return -EBUSY;
+#endif
 
 	/* check if the wpdma must be reinitialized */
 	if (mt792x_dma_need_reinit(dev)) {

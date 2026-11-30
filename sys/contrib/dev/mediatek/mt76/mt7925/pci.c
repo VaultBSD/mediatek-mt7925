@@ -34,12 +34,20 @@ static int mt7925e_init_reset(struct mt792x_dev *dev)
 
 static void mt7925e_unregister_device(struct mt792x_dev *dev)
 {
-	int i;
-	struct mt76_connac_pm *pm = &dev->pm;
 	struct ieee80211_hw *hw = mt76_hw(dev);
 
 	if (dev->phy.chip_cap & MT792x_CHIP_CAP_WF_RF_PIN_CTRL_EVT_EN)
 		wiphy_rfkill_stop_polling(hw->wiphy);
+
+#if defined(__FreeBSD__)
+	mt76_unregister_device(&dev->mt76);
+	mt7925_tx_token_put(dev);
+	/* Checked detach has already paused TX and drained NAPI. */
+	mt76_dma_cleanup_paused(&dev->mt76);
+	skb_queue_purge(&dev->mt76.mcu.res_q);
+#else
+	int i;
+	struct mt76_connac_pm *pm = &dev->pm;
 
 	cancel_work_sync(&dev->init_work);
 	mt76_unregister_device(&dev->mt76);
@@ -56,6 +64,7 @@ static void mt7925e_unregister_device(struct mt792x_dev *dev)
 	skb_queue_purge(&dev->mt76.mcu.res_q);
 
 	tasklet_disable(&dev->mt76.irq_tasklet);
+#endif
 }
 
 static void mt7925_reg_remap_restore(struct mt792x_dev *dev)
@@ -238,12 +247,22 @@ static int mt7925_dma_init(struct mt792x_dev *dev)
 				  MT7925_TX_MCU_RING_SIZE, MT_TX_RING_BASE);
 	if (ret)
 		return ret;
+#if defined(__FreeBSD__)
+	ret = mt76_dma_mcu_stage_alloc(&dev->mt76, MT_MCUQ_WM, PAGE_SIZE);
+	if (ret)
+		return ret;
+#endif
 
 	/* firmware download */
 	ret = mt76_init_mcu_queue(&dev->mt76, MT_MCUQ_FWDL, MT7925_TXQ_FWDL,
 				  MT7925_TX_FWDL_RING_SIZE, MT_TX_RING_BASE);
 	if (ret)
 		return ret;
+#if defined(__FreeBSD__)
+	ret = mt76_dma_mcu_stage_alloc(&dev->mt76, MT_MCUQ_FWDL, PAGE_SIZE);
+	if (ret)
+		return ret;
+#endif
 
 	/* rx event */
 	ret = mt76_queue_alloc(dev, &dev->mt76.q_rx[MT_RXQ_MCU],
@@ -438,9 +457,15 @@ static void mt7925_pci_remove(struct pci_dev *pdev)
 	struct mt76_dev *mdev = pci_get_drvdata(pdev);
 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
 
+#if defined(__FreeBSD__)
+	devm_free_irq(&pdev->dev, pdev->irq, dev);
+	tasklet_kill(&mdev->irq_tasklet);
+	mt7925e_unregister_device(dev);
+#else
 	mt7925e_unregister_device(dev);
 	set_bit(MT76_REMOVED, &mdev->phy.state);
 	devm_free_irq(&pdev->dev, pdev->irq, dev);
+#endif
 	mt76_free_device(&dev->mt76);
 	pci_free_irq_vectors(pdev);
 }
@@ -607,10 +632,12 @@ failed:
 #endif
 }
 
+#if !defined(__FreeBSD__)
 static void mt7925_pci_shutdown(struct pci_dev *pdev)
 {
 	mt7925_pci_remove(pdev);
 }
+#endif
 
 static int mt7925_pci_resume(struct device *device)
 {
@@ -636,11 +663,99 @@ static struct pci_driver mt7925_pci_driver = {
 	.id_table	= mt7925_pci_device_table,
 	.probe		= mt7925_pci_probe,
 	.remove		= mt7925_pci_remove,
+#if !defined(__FreeBSD__)
 	.shutdown       = mt7925_pci_shutdown,
+#endif
 	.driver.pm	= pm_sleep_ptr(&mt7925_pm_ops),
 };
 
+#if defined(__FreeBSD__)
+static int
+mt7925_bsd_quiesce(struct pci_dev *pdev)
+{
+	struct mt76_dev *mdev = pci_get_drvdata(pdev);
+	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+	int error;
+
+	if (!test_and_set_bit(MT76_REMOVED, &mdev->phy.state)) {
+		cancel_work_sync(&dev->init_work);
+		ieee80211_stop_queues(mdev->hw);
+		cancel_work_sync(&dev->reset_work);
+		cancel_delayed_work_sync(&dev->pm.ps_work);
+		cancel_work_sync(&dev->pm.wake_work);
+	}
+	mutex_lock(&mdev->mutex);
+	error = mt7925e_dma_pause(dev);
+	mutex_unlock(&mdev->mutex);
+	if (error)
+		return -error;
+
+	pci_clear_master(pdev);
+	if (!pcie_wait_for_pending_transactions(pdev->dev.bsddev, 100))
+		return ETIMEDOUT;
+	return 0;
+}
+
+static int
+mt7925_bsd_detach(device_t bdev)
+{
+	struct pci_dev *pdev = device_get_softc(bdev);
+	int error;
+
+	linux_set_current(curthread);
+	error = mt7925_bsd_quiesce(pdev);
+	if (error) {
+		device_printf(bdev,
+			      "DMA quiesce failed (%d); keeping resources attached\n",
+			      error);
+		return error;
+	}
+	return linux_pci_detach_device(pdev);
+}
+
+static int
+mt7925_bsd_shutdown(device_t bdev)
+{
+	linux_set_current(curthread);
+	return mt7925_bsd_quiesce(device_get_softc(bdev));
+}
+
+static int
+mt7925_bsd_probe(device_t bdev)
+{
+	/* Production probe enabled once init/reset/bounds/PM hardening lands. */
+	return ENXIO;
+}
+
+static int
+mt7925_bsd_attach(device_t bdev)
+{
+	const struct pci_device_id *id;
+
+	for (id = mt7925_pci_device_table; id->vendor; id++) {
+		if (id->vendor == pci_get_vendor(bdev) &&
+		    id->device == pci_get_device(bdev))
+			return linux_pci_attach_device(bdev, &mt7925_pci_driver,
+						       id, device_get_softc(bdev));
+	}
+	return ENXIO;
+}
+
+static device_method_t mt7925_bsd_methods[] = {
+	DEVMETHOD(device_probe, mt7925_bsd_probe),
+	DEVMETHOD(device_attach, mt7925_bsd_attach),
+	DEVMETHOD(device_detach, mt7925_bsd_detach),
+	DEVMETHOD(device_shutdown, mt7925_bsd_shutdown),
+	DEVMETHOD_END
+};
+
+static driver_t mt7925_bsd_driver = {
+	"mt7925_pci", mt7925_bsd_methods, sizeof(struct pci_dev)
+};
+DRIVER_MODULE(mt7925_pci, pci, mt7925_bsd_driver, NULL, NULL);
+#else
 module_pci_driver(mt7925_pci_driver);
+#endif
 
 MODULE_DEVICE_TABLE(pci, mt7925_pci_device_table);
 MODULE_FIRMWARE(MT7925_FIRMWARE_WM);
