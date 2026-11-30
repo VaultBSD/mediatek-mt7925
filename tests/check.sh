@@ -8,6 +8,7 @@ leaks=0
 if [ "$(uname -s)" = Linux ]; then
     leaks=1
 fi
+
 "$compiler" -std=c11 -Wall -Wextra -Werror -g -O1 -Ibt \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     -fprofile-instr-generate -fcoverage-mapping \
@@ -26,3 +27,9 @@ awk '/^TOTAL/ {
      END { if (!found) exit 1 }' .test/coverage.txt
 llvm-cov export .test/test_mt7925 -instr-profile=.test/mt7925.profdata bt/mt7925.c \
     > .test/coverage.json
+
+"$compiler" -std=c11 -Wall -Wextra -Werror -g -O1 -Itests/mock_inc \
+    -fsanitize=address,undefined -fno-omit-frame-pointer \
+    tests/test_wifi.c -o .test/test_wifi
+ASAN_OPTIONS=detect_leaks=$leaks UBSAN_OPTIONS=halt_on_error=1 \
+    .test/test_wifi
