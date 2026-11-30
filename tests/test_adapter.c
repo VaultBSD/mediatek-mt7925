@@ -17,13 +17,14 @@ static const struct firmware firmware = {
 };
 static const struct firmware *available;
 static usb_error_t request_error, setup_error;
-static int setup_result, attach_result, if2, state;
+static int setup_result, attach_result, detach_result, if2, state;
 static unsigned locks, releases, stops, starts, submits, stalls, parents, power_offs;
 static volatile uintptr_t *active_mutex;
 static struct usb_xfer *const xfer = (void *)&state;
 
 struct kobj_class ubt_driver;
 struct kobjop_desc device_attach_desc;
+struct kobjop_desc device_detach_desc;
 struct kobjop_desc device_probe_desc;
 struct kobjop_desc device_shutdown_desc;
 
@@ -118,13 +119,18 @@ int pause_sbt(const char *why, sbintime_t duration, sbintime_t precision, int fl
 }
 
 static int parent_attach(device_t dev __unused) { return attach_result; }
+static int parent_detach(device_t dev __unused) { return detach_result; }
 
 kobj_method_t *kobj_lookup_method(kobj_class_t cls, kobj_method_t **cache,
     kobjop_desc_t desc)
 {
-    static kobj_method_t method = { &device_attach_desc, (kobjop_t)parent_attach };
-    CHECK(cls == &ubt_driver && cache == NULL && desc == &device_attach_desc);
-    return &method;
+    static kobj_method_t attach_method = { &device_attach_desc, (kobjop_t)parent_attach };
+    static kobj_method_t detach_method = { &device_detach_desc, (kobjop_t)parent_detach };
+    CHECK(cls == &ubt_driver && cache == NULL);
+    if (desc == &device_detach_desc)
+        return &detach_method;
+    CHECK(desc == &device_attach_desc);
+    return &attach_method;
 }
 
 struct usb_interface *usbd_get_iface(struct usb_device *dev, uint8_t iface)
@@ -202,14 +208,18 @@ int main(void)
     setup_result = 0;
     attach_result = ENXIO;
     if2 = 1;
-    CHECK(mtk_attach(NULL) == ENXIO && parents == 0);
+    CHECK(mtk_attach(NULL) == ENXIO && parents == 0 && power_offs == 1);
     attach_result = 0;
     if2 = 0;
     CHECK(mtk_attach(NULL) == 0 && parents == 0);
     if2 = 1;
     CHECK(mtk_attach(NULL) == 0 && parents == 1);
     CHECK(starts == 4 && stops == 5 && releases == 5 && active_mutex == NULL);
-    CHECK(mtk_shutdown(NULL) == 0 && power_offs == 1);
-    printf("PASS: probe filters, USB completion and errors, attachment cleanup, shutdown\n");
+    detach_result = EBUSY;
+    CHECK(mtk_detach(NULL) == EBUSY && power_offs == 1);
+    detach_result = 0;
+    CHECK(mtk_detach(NULL) == 0 && power_offs == 2);
+    CHECK(mtk_shutdown(NULL) == 0 && power_offs == 3);
+    printf("PASS: probe filters, USB completion and errors, attachment cleanup, detach, shutdown\n");
     return 0;
 }

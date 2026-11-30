@@ -18,6 +18,6 @@ Every functional, lifecycle, memory-safety, and hardware validation issue discov
 
 | ID | Summary | Root Cause & Impact | Status | Verification |
 | :--- | :--- | :--- | :--- | :--- |
-| `BT-01` | Audit `ng_ubt_mtk` detach/reattach lifecycle, warm firmware re-load, and USB hot-swap | Currently lacks custom `device_detach`; must verify `kldunload`/`kldload` when patch already resident (`FW_VERSION`), endpoint stall/toggle recovery, and live USB unplug/replug | Open | Planned on `0e8d:0717` QEMU passthrough |
+| `BT-01` | Audit `ng_ubt_mtk` detach/reattach lifecycle, warm firmware re-load, and USB hot-swap | Inherited `ubt_detach` directly without `mt7925_power_off`; missing radio power-off rollback on failed attach or detach | Fixed (source) | Added symmetric `mtk_detach` + attach-failure power-off rollback; pending HW hot-swap/unload test |
 | `BT-02` | Verify `net.bluetooth.usb_isoc_enable` behavior (`0` vs `1`) under detach/unload | Stock `ng_ubt` ISOC handling may affect teardown or SCO stability; must test and document/guard cleanly | Open | Planned on `GENERIC`, `KASAN`, `KMSAN` |
 | `BT-03` | High-load Bluetooth L2CAP stress, pairing/auth, warm reset, USB suspend/resume, and Wi-Fi+BT coexistence | Must pass sustained multi-MiB SHA-256 verified L2CAP transfers, rapid lifecycle stress, and concurrent Wi-Fi+BT traffic on `GENERIC`, `KASAN`, `KMSAN` | Open | Planned against `flowx13` peer |

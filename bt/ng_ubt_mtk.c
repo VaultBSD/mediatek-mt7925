@@ -122,9 +122,28 @@ mtk_attach(device_t dev)
     device_printf(dev, "MT7925 firmware initialized; attaching USB HCI\n");
     error = ((device_attach_t *)kobj_lookup_method(&ubt_driver, NULL,
         &device_attach_desc)->func)(dev);
+    if (error != 0) {
+        (void)mt7925_power_off(&io);
+        return error;
+    }
     /* Interface 2 is the same controller's additional ISO transport. */
-    if (error == 0 && usbd_get_iface(uaa->device, 2) != NULL)
+    if (usbd_get_iface(uaa->device, 2) != NULL)
         usbd_set_parent_iface(uaa->device, 2, uaa->info.bIfaceIndex);
+    return 0;
+}
+
+static int
+mtk_detach(device_t dev)
+{
+    struct usb_attach_arg *uaa = device_get_ivars(dev);
+    struct mt7925_io io = {uaa->device, mtk_ctrl, mtk_sleep};
+    int error;
+
+    error = ((device_detach_t *)kobj_lookup_method(&ubt_driver, NULL,
+        &device_detach_desc)->func)(dev);
+    /* Detach must succeed even if an unplugged controller rejects power-off. */
+    if (error == 0)
+        (void)mt7925_power_off(&io);
     return error;
 }
 
@@ -141,6 +160,7 @@ mtk_shutdown(device_t dev)
 static device_method_t mtk_methods[] = {
     DEVMETHOD(device_probe, mtk_probe),
     DEVMETHOD(device_attach, mtk_attach),
+    DEVMETHOD(device_detach, mtk_detach),
     DEVMETHOD(device_shutdown, mtk_shutdown),
     DEVMETHOD_END
 };
