@@ -531,7 +531,6 @@ static void mt7925_pci_remove(struct pci_dev *pdev)
 
 static int mt7925_pci_suspend(struct device *device)
 {
-#if !defined(__FreeBSD__) || defined(CONFIG_PM_SLEEP)
 	struct pci_dev *pdev = to_pci_dev(device);
 	struct mt76_dev *mdev = pci_get_drvdata(pdev);
 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
@@ -539,6 +538,7 @@ static int mt7925_pci_suspend(struct device *device)
 	int i, err, ret;
 
 	pm->suspended = true;
+	dev->hif_idle = false;
 	dev->hif_resumed = false;
 	flush_work(&dev->reset_work);
 	cancel_delayed_work_sync(&pm->ps_work);
@@ -558,7 +558,9 @@ static int mt7925_pci_suspend(struct device *device)
 	 */
 	mt7925_mcu_set_deep_sleep(dev, true);
 
-	mt76_connac_mcu_set_hif_suspend(mdev, true, false);
+	err = mt76_connac_mcu_set_hif_suspend(mdev, true, false);
+	if (err)
+		goto restore_suspend;
 	ret = wait_event_timeout(dev->wait,
 				 dev->hif_idle, 3 * HZ);
 	if (!ret) {
@@ -573,14 +575,21 @@ static int mt7925_pci_suspend(struct device *device)
 		napi_disable(&mdev->napi[i]);
 	}
 
-	/* wait until dma is idle  */
-	mt76_poll(dev, MT_WFDMA0_GLO_CFG,
-		  MT_WFDMA0_GLO_CFG_TX_DMA_BUSY |
-		  MT_WFDMA0_GLO_CFG_RX_DMA_BUSY, 0, 1000);
-
-	/* put dma disabled */
+	/* Stop new DMA before waiting for in-flight work to drain. */
 	mt76_clear(dev, MT_WFDMA0_GLO_CFG,
 		   MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN);
+	if (!mt76_poll(dev, MT_WFDMA0_GLO_CFG,
+		       MT_WFDMA0_GLO_CFG_TX_DMA_BUSY |
+		       MT_WFDMA0_GLO_CFG_RX_DMA_BUSY, 0, 1000)) {
+		err = -ETIMEDOUT;
+		goto restore_dma;
+	}
+#if defined(__FreeBSD__)
+	if (!pcie_wait_for_pending_transactions(pdev->dev.bsddev, 100)) {
+		err = -ETIMEDOUT;
+		goto restore_dma;
+	}
+#endif
 
 	/* disable interrupt */
 	mt76_wr(dev, dev->irq_map->host_irq_enable, 0);
@@ -592,11 +601,17 @@ static int mt7925_pci_suspend(struct device *device)
 
 	err = mt792x_mcu_fw_pmctrl(dev);
 	if (err)
-		goto restore_napi;
+		goto restore_irq;
 
 	return 0;
 
-restore_napi:
+restore_irq:
+	mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0xff);
+	mt76_wr(dev, dev->irq_map->host_irq_enable, mdev->mmio.irqmask);
+restore_dma:
+	mt76_set(dev, MT_WFDMA0_GLO_CFG,
+		 MT_WFDMA0_GLO_CFG_TX_DMA_EN | MT_WFDMA0_GLO_CFG_RX_DMA_EN);
+	mt76_worker_enable(&mdev->tx_worker);
 	mt76_for_each_q_rx(mdev, i) {
 		napi_enable(&mdev->napi[i]);
 	}
@@ -617,14 +632,10 @@ restore_suspend:
 		mt792x_reset(&dev->mt76);
 
 	return err;
-#else
-	return (-EOPNOTSUPP);
-#endif
 }
 
 static int _mt7925_pci_resume(struct device *device, bool restore)
 {
-#if !defined(__FreeBSD__) || defined(CONFIG_PM_SLEEP)
 	struct pci_dev *pdev = to_pci_dev(device);
 	struct mt76_dev *mdev = pci_get_drvdata(pdev);
 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
@@ -636,7 +647,9 @@ static int _mt7925_pci_resume(struct device *device, bool restore)
 	if (err < 0)
 		goto failed;
 
-	mt792x_wpdma_reinit_cond(dev);
+	err = mt792x_wpdma_reinit_cond(dev);
+	if (err)
+		goto failed;
 
 	/* enable interrupt */
 	mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0xff);
@@ -686,9 +699,6 @@ failed:
 		mt792x_reset(&dev->mt76);
 
 	return err;
-#else
-	return (-EOPNOTSUPP);
-#endif
 }
 
 #if !defined(__FreeBSD__)
@@ -782,7 +792,16 @@ mt7925_bsd_shutdown(device_t bdev)
 static int
 mt7925_bsd_probe(device_t bdev)
 {
-	/* Production probe enabled once init/reset/bounds/PM hardening lands. */
+	const struct pci_device_id *id;
+	uint16_t vendor = pci_get_vendor(bdev);
+	uint16_t device = pci_get_device(bdev);
+
+	for (id = mt7925_pci_device_table; id->vendor; id++) {
+		if (id->vendor == vendor && id->device == device) {
+			device_set_desc(bdev, "MediaTek MT7925 Wi-Fi 7 Wireless");
+			return BUS_PROBE_DEFAULT;
+		}
+	}
 	return ENXIO;
 }
 
@@ -800,11 +819,36 @@ mt7925_bsd_attach(device_t bdev)
 	return ENXIO;
 }
 
+static int
+mt7925_bsd_suspend(device_t bdev)
+{
+	struct pci_dev *pdev = device_get_softc(bdev);
+	struct mt76_dev *mdev = pci_get_drvdata(pdev);
+
+	linux_set_current(curthread);
+	if (!mdev || !test_bit(MT76_STATE_REGISTERED, &mdev->phy.state) ||
+	    test_bit(MT76_REMOVED, &mdev->phy.state) ||
+	    test_bit(MT76_RESET, &mdev->phy.state))
+		return EBUSY;
+	return -mt7925_pci_suspend(&pdev->dev);
+}
+
+static int
+mt7925_bsd_resume(device_t bdev)
+{
+	struct pci_dev *pdev = device_get_softc(bdev);
+
+	linux_set_current(curthread);
+	return -mt7925_pci_resume(&pdev->dev);
+}
+
 static device_method_t mt7925_bsd_methods[] = {
 	DEVMETHOD(device_probe, mt7925_bsd_probe),
 	DEVMETHOD(device_attach, mt7925_bsd_attach),
 	DEVMETHOD(device_detach, mt7925_bsd_detach),
 	DEVMETHOD(device_shutdown, mt7925_bsd_shutdown),
+	DEVMETHOD(device_suspend, mt7925_bsd_suspend),
+	DEVMETHOD(device_resume, mt7925_bsd_resume),
 	DEVMETHOD_END
 };
 
