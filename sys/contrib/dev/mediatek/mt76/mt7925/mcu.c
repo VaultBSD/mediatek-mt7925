@@ -29,6 +29,8 @@ int mt7925_mcu_parse_response(struct mt76_dev *mdev, int cmd,
 		return -ETIMEDOUT;
 	}
 
+	if (skb->len < sizeof(*rxd))
+		return -EMSGSIZE;
 	rxd = (struct mt7925_mcu_rxd *)skb->data;
 	if (seq != rxd->seq)
 		return -EAGAIN;
@@ -44,6 +46,8 @@ int mt7925_mcu_parse_response(struct mt76_dev *mdev, int cmd,
 		   cmd == MCU_UNI_CMD(SUSPEND)) {
 		struct mt7925_mcu_uni_event *event;
 
+		if (skb->len - sizeof(*rxd) < sizeof(*event))
+			return -EMSGSIZE;
 		skb_pull(skb, sizeof(*rxd));
 		event = (struct mt7925_mcu_uni_event *)skb->data;
 		ret = le32_to_cpu(event->status);
@@ -295,7 +299,12 @@ mt7925_mcu_connection_loss_event(struct mt792x_dev *dev, struct sk_buff *skb)
 	struct mt76_phy *mphy = &dev->mt76.phy;
 
 	skb_pull(skb, sizeof(struct mt7925_mcu_rxd));
+	if (skb->len < sizeof(*event))
+		return;
 	event = (struct mt7925_uni_beacon_loss_event *)skb->data;
+	if (le16_to_cpu(event->beacon_loss.len) < sizeof(event->beacon_loss) ||
+	    le16_to_cpu(event->beacon_loss.len) > skb->len - sizeof(event->hdr))
+		return;
 
 	ieee80211_iterate_active_interfaces_atomic(mphy->hw,
 					IEEE80211_IFACE_ITER_RESUME_ALL,
@@ -360,17 +369,31 @@ mt7925_mcu_handle_hif_ctrl_basic(struct mt792x_dev *dev, struct tlv *tlv)
 	wake_up(&dev->wait);
 }
 
+/* Only advance past a complete record, including its type-specific fields. */
+static struct tlv *
+mt7925_event_next(struct sk_buff *skb, u16 known_tag, size_t known_size)
+{
+	struct tlv *tlv = (struct tlv *)skb->data;
+	unsigned int len;
+
+	if (skb->len < sizeof(*tlv))
+		return NULL;
+	len = le16_to_cpu(tlv->len);
+	if (len < sizeof(*tlv) || len > skb->len ||
+	    (le16_to_cpu(tlv->tag) == known_tag && len < known_size))
+		return NULL;
+	skb_pull(skb, len);
+	return tlv;
+}
+
 static void
 mt7925_mcu_uni_hif_ctrl_event(struct mt792x_dev *dev, struct sk_buff *skb)
 {
 	struct tlv *tlv;
-	u32 tlv_len;
 
 	skb_pull(skb, sizeof(struct mt7925_mcu_rxd) + 4);
-	tlv = (struct tlv *)skb->data;
-	tlv_len = skb->len;
-
-	while (tlv_len > 0 && le16_to_cpu(tlv->len) <= tlv_len) {
+	while ((tlv = mt7925_event_next(skb, UNI_EVENT_HIF_CTRL_BASIC,
+					sizeof(struct mt7925_mcu_hif_ctrl_basic_tlv))) != NULL) {
 		switch (le16_to_cpu(tlv->tag)) {
 		case UNI_EVENT_HIF_CTRL_BASIC:
 			mt7925_mcu_handle_hif_ctrl_basic(dev, tlv);
@@ -378,8 +401,6 @@ mt7925_mcu_uni_hif_ctrl_event(struct mt792x_dev *dev, struct sk_buff *skb)
 		default:
 			break;
 		}
-		tlv_len -= le16_to_cpu(tlv->len);
-		tlv = (struct tlv *)((char *)(tlv) + le16_to_cpu(tlv->len));
 	}
 }
 
@@ -387,13 +408,10 @@ static void
 mt7925_mcu_uni_roc_event(struct mt792x_dev *dev, struct sk_buff *skb)
 {
 	struct tlv *tlv;
-	int i = 0;
 
 	skb_pull(skb, sizeof(struct mt7925_mcu_rxd) + 4);
-
-	while (i < skb->len) {
-		tlv = (struct tlv *)(skb->data + i);
-
+	while ((tlv = mt7925_event_next(skb, UNI_EVENT_ROC_GRANT,
+					sizeof(struct mt7925_roc_grant_tlv))) != NULL) {
 		switch (le16_to_cpu(tlv->tag)) {
 		case UNI_EVENT_ROC_GRANT:
 			mt7925_mcu_roc_handle_grant(dev, tlv);
@@ -401,8 +419,6 @@ mt7925_mcu_uni_roc_event(struct mt792x_dev *dev, struct sk_buff *skb)
 		case UNI_EVENT_ROC_GRANT_SUB_LINK:
 			break;
 		}
-
-		i += le16_to_cpu(tlv->len);
 	}
 }
 
@@ -431,13 +447,10 @@ mt7925_mcu_tx_done_event(struct mt792x_dev *dev, struct sk_buff *skb)
 		u8 data[];
 	} __packed * txs;
 	struct tlv *tlv;
-	u32 tlv_len;
 
 	skb_pull(skb, sizeof(struct mt7925_mcu_rxd) + 4);
-	tlv = (struct tlv *)skb->data;
-	tlv_len = skb->len;
-
-	while (tlv_len > 0 && le16_to_cpu(tlv->len) <= tlv_len) {
+	while ((tlv = mt7925_event_next(skb, UNI_EVENT_TX_DONE_RAW,
+					sizeof(*tlv) + sizeof(*txs) + 4 * sizeof(__le32))) != NULL) {
 		switch (le16_to_cpu(tlv->tag)) {
 		case UNI_EVENT_TX_DONE_RAW:
 			txs = (struct mt7925_mcu_txs_event *)tlv->data;
@@ -446,8 +459,6 @@ mt7925_mcu_tx_done_event(struct mt792x_dev *dev, struct sk_buff *skb)
 		default:
 			break;
 		}
-		tlv_len -= le16_to_cpu(tlv->len);
-		tlv = (struct tlv *)((char *)(tlv) + le16_to_cpu(tlv->len));
 	}
 }
 
@@ -477,17 +488,14 @@ static void
 mt7925_mcu_rssi_monitor_event(struct mt792x_dev *dev, struct sk_buff *skb)
 {
 	struct tlv *tlv;
-	u32 tlv_len;
 	struct mt7925_uni_rssi_monitor_event *event;
 
 	skb_pull(skb, sizeof(struct mt7925_mcu_rxd) + 4);
-	tlv = (struct tlv *)skb->data;
-	tlv_len = skb->len;
-
-	while (tlv_len > 0 && le16_to_cpu(tlv->len) <= tlv_len) {
+	while ((tlv = mt7925_event_next(skb, UNI_EVENT_RSSI_MONITOR_INFO,
+					sizeof(*event))) != NULL) {
 		switch (le16_to_cpu(tlv->tag)) {
 		case UNI_EVENT_RSSI_MONITOR_INFO:
-			event = (struct mt7925_uni_rssi_monitor_event *)skb->data;
+			event = (struct mt7925_uni_rssi_monitor_event *)tlv;
 			ieee80211_iterate_active_interfaces_atomic(dev->mt76.hw,
 								   IEEE80211_IFACE_ITER_RESUME_ALL,
 								   mt7925_mcu_rssi_monitor_iter,
@@ -496,8 +504,6 @@ mt7925_mcu_rssi_monitor_event(struct mt792x_dev *dev, struct sk_buff *skb)
 		default:
 			break;
 		}
-		tlv_len -= le16_to_cpu(tlv->len);
-		tlv = (struct tlv *)((char *)(tlv) + le16_to_cpu(tlv->len));
 	}
 }
 
@@ -527,21 +533,30 @@ mt7925_mcu_uni_debug_msg_event(struct mt792x_dev *dev, struct sk_buff *skb)
 			} __packed txt;
 		};
 	} __packed * hdr;
+	unsigned int len;
 
 	skb_pull(skb, sizeof(struct mt7925_mcu_rxd) + 4);
+	if (skb->len < sizeof(struct tlv))
+		return;
 	hdr = (struct mt7925_uni_debug_msg *)skb->data;
 
+	len = le16_to_cpu(hdr->len);
+	if (len <= offsetof(struct mt7925_uni_debug_msg, id) || len > skb->len)
+		return;
 	if (hdr->id == 0x28) {
 		skb_pull(skb, offsetof(struct mt7925_uni_debug_msg, id));
-		wiphy_info(mt76_hw(dev)->wiphy, "%.*s", skb->len, skb->data);
+		wiphy_info(mt76_hw(dev)->wiphy, "%.*s",
+			   (int)(len - offsetof(struct mt7925_uni_debug_msg, id)),
+			   skb->data);
 		return;
-	} else if (hdr->id != 0xa8) {
+	} else if (hdr->id != 0xa8 ||
+		   len < offsetof(struct mt7925_uni_debug_msg, txt)) {
 		return;
 	}
 
-	if (hdr->type == 0) { /* idx log */
-		int i, ret, len = PAGE_SIZE - 1, nr_val;
-		struct page *page = dev_alloc_pages(get_order(len));
+	if (hdr->type == 0 && len >= sizeof(*hdr)) { /* idx log */
+		int i, ret, plen = PAGE_SIZE - 1, nr_val;
+		struct page *page = dev_alloc_pages(get_order(plen));
 		__le32 *val;
 		char *buf, *cur;
 
@@ -551,21 +566,23 @@ mt7925_mcu_uni_debug_msg_event(struct mt792x_dev *dev, struct sk_buff *skb)
 		buf = page_address(page);
 		cur = buf;
 
-		nr_val = (le16_to_cpu(hdr->len) - sizeof(*hdr)) / 4;
+		nr_val = (len - sizeof(*hdr)) / 4;
 		val = (__le32 *)hdr->idx.data;
-		for (i = 0; i < nr_val && len > 0; i++) {
-			ret = snprintf(cur, len, "0x%x,", le32_to_cpu(val[i]));
+		for (i = 0; i < nr_val && plen > 0; i++) {
+			ret = scnprintf(cur, plen, "0x%x,", le32_to_cpu(val[i]));
 			if (ret <= 0)
 				break;
 
 			cur += ret;
-			len -= ret;
+			plen -= ret;
 		}
 		if (cur > buf)
 			wiphy_info(mt76_hw(dev)->wiphy, "idx: 0x%X,%d,%s",
 				   le32_to_cpu(hdr->idx.idx), nr_val, buf);
 		put_page(page);
-	} else if (hdr->type == 2) { /* str log */
+	} else if (hdr->type == 2 &&
+		   len >= offsetof(struct mt7925_uni_debug_msg, txt.data) &&
+		   hdr->txt.len <= len - offsetof(struct mt7925_uni_debug_msg, txt.data)) { /* str log */
 		wiphy_info(mt76_hw(dev)->wiphy, "%.*s", hdr->txt.len, hdr->txt.data);
 	}
 }
@@ -577,6 +594,11 @@ mt7925_mcu_uni_rx_unsolicited_event(struct mt792x_dev *dev,
 	struct mt7925_mcu_rxd *rxd;
 
 	rxd = (struct mt7925_mcu_rxd *)skb->data;
+
+	if (skb->len < sizeof(*rxd) + 4) {
+		dev_kfree_skb(skb);
+		return;
+	}
 
 	switch (rxd->eid) {
 	case MCU_UNI_EVENT_HIF_CTRL:
@@ -601,6 +623,8 @@ mt7925_mcu_uni_rx_unsolicited_event(struct mt792x_dev *dev,
 		mt7925_mcu_rssi_monitor_event(dev, skb);
 		break;
 	case MCU_UNI_EVENT_COREDUMP:
+		if (skb->len < sizeof(*rxd) + 8)
+			break;
 		dev->fw_assert = true;
 		mt76_connac_mcu_coredump_event(&dev->mt76, skb, &dev->coredump);
 		return;
@@ -612,11 +636,18 @@ mt7925_mcu_uni_rx_unsolicited_event(struct mt792x_dev *dev,
 
 void mt7925_mcu_rx_event(struct mt792x_dev *dev, struct sk_buff *skb)
 {
-	struct mt7925_mcu_rxd *rxd = (struct mt7925_mcu_rxd *)skb->data;
+	struct mt7925_mcu_rxd *rxd;
 
-	if (skb_linearize(skb))
+	if (skb_linearize(skb)) {
+		dev_kfree_skb(skb);
 		return;
+	}
 
+	if (skb->len < sizeof(*rxd)) {
+		dev_kfree_skb(skb);
+		return;
+	}
+	rxd = (struct mt7925_mcu_rxd *)skb->data;
 	if (rxd->option & MCU_UNI_CMD_UNSOLICITED_EVENT) {
 		mt7925_mcu_uni_rx_unsolicited_event(dev, skb);
 		return;
@@ -1376,7 +1407,7 @@ int mt7925_mcu_set_mlo_roc(struct mt792x_bss_conf *mconf, u16 sel_links,
 			continue;
 
 		chan = links[i].chan;
-		center_ch = ieee80211_frequency_to_channel(chan->center_freq);
+		center_ch = mt76_frequency_to_channel(chan->center_freq);
 		req.roc[i].len = cpu_to_le16(sizeof(struct roc_acquire_tlv));
 		req.roc[i].tag = cpu_to_le16(links[i].tag);
 		req.roc[i].tokenid = token_id;
@@ -1401,7 +1432,8 @@ int mt7925_mcu_set_mlo_roc(struct mt792x_bss_conf *mconf, u16 sel_links,
 		else if (chan->hw_value > center_ch)
 			req.roc[i].sco = 3; /* SCB */
 
-		req.roc[i].band = ch_band[chan->band];
+		req.roc[i].band = chan->band < ARRAY_SIZE(ch_band) ?
+				  ch_band[chan->band] : 0;
 	}
 
 	return mt76_mcu_send_msg(&mvif->phy->dev->mt76, MCU_UNI_CMD(ROC),
@@ -1412,7 +1444,7 @@ int mt7925_mcu_set_roc(struct mt792x_phy *phy, struct mt792x_bss_conf *mconf,
 		       struct ieee80211_channel *chan, int duration,
 		       enum mt7925_roc_req type, u8 token_id)
 {
-	int center_ch = ieee80211_frequency_to_channel(chan->center_freq);
+	int center_ch = mt76_frequency_to_channel(chan->center_freq);
 	struct mt792x_dev *dev = phy->dev;
 	struct {
 		struct {
@@ -2090,7 +2122,9 @@ int mt7925_get_txpwr_info(struct mt792x_dev *dev, u8 band_idx, struct mt7925_txp
 		.catg = TXPOWER_ALL_RATE_POWER_INFO,
 		.band_idx = band_idx,
 	};
-	struct sk_buff *skb;
+	const size_t prefix = offsetof(struct mt7925_txpwr_event, tag);
+	const size_t fixed = offsetof(struct mt7925_txpwr_event, rsv1) + 1;
+	struct sk_buff *skb = NULL;
 	int ret;
 
 	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_UNI_CMD(TXPOWER),
@@ -2098,12 +2132,19 @@ int mt7925_get_txpwr_info(struct mt792x_dev *dev, u8 band_idx, struct mt7925_txp
 	if (ret)
 		return ret;
 
+	if (!skb)
+		return -ENODATA;
 	event = (struct mt7925_txpwr_event *)skb->data;
-	memcpy(txpwr, &event->txpwr, sizeof(event->txpwr));
+	/* The TLV length excludes the reserved prefix and any trailing padding. */
+	if (skb->len < fixed || le16_to_cpu(event->len) < fixed - prefix ||
+	    le16_to_cpu(event->len) > skb->len - prefix)
+		ret = -EMSGSIZE;
+	else
+		memcpy(txpwr, &event->txpwr, sizeof(event->txpwr));
 
 	dev_kfree_skb(skb);
 
-	return 0;
+	return ret;
 }
 
 int mt7925_mcu_set_sniffer(struct mt792x_dev *dev, struct ieee80211_vif *vif,
@@ -2185,7 +2226,7 @@ int mt7925_mcu_config_sniffer(struct mt792x_vif *vif,
 			.tag = cpu_to_le16(UNI_SNIFFER_CONFIG),
 			.len = cpu_to_le16(sizeof(req.tlv)),
 			.control_ch = chandef->chan->hw_value,
-			.center_ch = ieee80211_frequency_to_channel(freq1),
+			.center_ch = mt76_frequency_to_channel(freq1),
 			.drop_err = 1,
 		},
 	};
@@ -2196,7 +2237,7 @@ int mt7925_mcu_config_sniffer(struct mt792x_vif *vif,
 		req.tlv.bw = ch_width[chandef->width];
 
 	if (freq2)
-		req.tlv.center_ch2 = ieee80211_frequency_to_channel(freq2);
+		req.tlv.center_ch2 = mt76_frequency_to_channel(freq2);
 
 	if (req.tlv.control_ch < req.tlv.center_ch)
 		req.tlv.sco = 1; /* SCA */
@@ -2307,7 +2348,7 @@ void mt7925_mcu_bss_rlm_tlv(struct sk_buff *skb, struct mt76_phy *phy,
 	tlv = mt76_connac_mcu_add_tlv(skb, UNI_BSS_INFO_RLM, sizeof(*req));
 	req = (struct bss_rlm_tlv *)tlv;
 	req->control_channel = chandef->chan->hw_value;
-	req->center_chan = ieee80211_frequency_to_channel(freq1);
+	req->center_chan = mt76_frequency_to_channel(freq1);
 	req->center_chan2 = 0;
 	req->tx_streams = hweight8(phy->antenna_mask);
 	req->ht_op_info = 4; /* set HT 40M allowed */
@@ -2339,7 +2380,7 @@ void mt7925_mcu_bss_rlm_tlv(struct sk_buff *skb, struct mt76_phy *phy,
 		break;
 	case NL80211_CHAN_WIDTH_80P80:
 		req->bw = CMD_CBW_8080MHZ;
-		req->center_chan2 = ieee80211_frequency_to_channel(freq2);
+		req->center_chan2 = mt76_frequency_to_channel(freq2);
 		break;
 	case NL80211_CHAN_WIDTH_160:
 		req->bw = CMD_CBW_160MHZ;
@@ -2917,7 +2958,7 @@ mt7925_mcu_build_scan_ie_tlv(struct mt76_dev *mdev,
 	enum nl80211_band i;
 	struct tlv *tlv;
 	const u8 *ies;
-	u16 ies_len;
+	size_t ies_len;
 
 	for (i = 0; i <= NL80211_BAND_6GHZ; i++) {
 		if (i == NL80211_BAND_60GHZ)
@@ -2929,7 +2970,7 @@ mt7925_mcu_build_scan_ie_tlv(struct mt76_dev *mdev,
 		if (!ies || !ies_len)
 			continue;
 
-		if (ies_len > max_len)
+		if (max_len < sizeof(*ie) || ies_len > max_len - sizeof(*ie))
 			return;
 
 		tlv = mt76_connac_mcu_add_tlv(skb, UNI_SCAN_IE,
@@ -3109,7 +3150,7 @@ int mt7925_mcu_sched_scan_req(struct mt76_phy *phy,
 
 	max_len = sizeof(*hdr) + sizeof(*req) + sizeof(*ssid) +
 		  sizeof(*chan_info) + sizeof(*ie) +
-		  sizeof(*match);
+		  MT76_CONNAC_SCAN_IE_LEN + sizeof(*match);
 
 	skb = mt76_mcu_msg_alloc(mdev, NULL, max_len);
 	if (!skb)
@@ -3128,30 +3169,39 @@ int mt7925_mcu_sched_scan_req(struct mt76_phy *phy,
 	if (sreq->flags & NL80211_SCAN_FLAG_RANDOM_ADDR)
 		req->scan_func |= SCAN_FUNC_RANDOM_MAC;
 
-	req->intervals_num = sreq->n_scan_plans;
+	req->intervals_num = min_t(u8, sreq->n_scan_plans,
+				   ARRAY_SIZE(req->intervals));
 	for (i = 0; i < req->intervals_num; i++)
 		req->intervals[i] = cpu_to_le16(sreq->scan_plans[i].interval);
 
 	tlv = mt76_connac_mcu_add_tlv(skb, UNI_SCAN_SSID, sizeof(*ssid));
 	ssid = (struct scan_ssid_tlv *)tlv;
 
-	ssid->ssids_num = sreq->n_ssids;
+	ssid->ssids_num = min_t(u8, sreq->n_ssids, ARRAY_SIZE(ssid->ssids));
 	ssid->ssid_type = BIT(2);
 	for (i = 0; i < ssid->ssids_num; i++) {
+		size_t ssid_len;
+
 		cfg_ssid = &sreq->ssids[i];
-		memcpy(ssid->ssids[i].ssid, cfg_ssid->ssid, cfg_ssid->ssid_len);
-		ssid->ssids[i].ssid_len = cpu_to_le32(cfg_ssid->ssid_len);
+		ssid_len = min_t(size_t, cfg_ssid->ssid_len,
+				 sizeof(ssid->ssids[i].ssid));
+		memcpy(ssid->ssids[i].ssid, cfg_ssid->ssid, ssid_len);
+		ssid->ssids[i].ssid_len = cpu_to_le32(ssid_len);
 	}
 
 	tlv = mt76_connac_mcu_add_tlv(skb, UNI_SCAN_SSID_MATCH_SETS, sizeof(*match));
 	match = (struct scan_sched_ssid_match_sets *)tlv;
-	match->match_num = sreq->n_match_sets;
+	match->match_num = min_t(u8, sreq->n_match_sets,
+				 ARRAY_SIZE(match->match));
 	for (i = 0; i < match->match_num; i++) {
+		size_t ssid_len;
+
 		cfg_match = &sreq->match_sets[i];
-		memcpy(match->match[i].ssid, cfg_match->ssid.ssid,
-		       cfg_match->ssid.ssid_len);
+		ssid_len = min_t(size_t, cfg_match->ssid.ssid_len,
+				 sizeof(match->match[i].ssid));
+		memcpy(match->match[i].ssid, cfg_match->ssid.ssid, ssid_len);
 		match->match[i].rssi_th = cpu_to_le32(cfg_match->rssi_thold);
-		match->match[i].ssid_len = cfg_match->ssid.ssid_len;
+		match->match[i].ssid_len = ssid_len;
 	}
 
 	tlv = mt76_connac_mcu_add_tlv(skb, UNI_SCAN_CHANNEL, sizeof(*chan_info));
@@ -3649,12 +3699,101 @@ mt7925_mcu_build_sku(struct mt76_dev *dev, s8 *sku,
 }
 
 static int
-mt7925_mcu_rate_txpower_band(struct mt76_phy *phy,
-			     enum nl80211_band band)
+mt7925_mcu_send_power_channels(struct mt76_phy *phy, enum nl80211_band band,
+			       const u8 *ch_list, int n_chan)
 {
-	int tx_power, n_chan, last_ch, err = 0, idx = 0;
-	int i, sku_len, batch_size, batch_len = 3;
+	int tx_power, err = 0, idx = 0;
+	int sku_len;
 	struct mt76_dev *dev = phy->dev;
+	struct mt76_power_limits *limits;
+	struct mt7925_sku_tlv *sku_tlbv;
+
+	sku_len = sizeof(*sku_tlbv);
+	tx_power = 2 * phy->hw->conf.power_level;
+	if (!tx_power)
+		tx_power = 127;
+
+	limits = devm_kmalloc(dev->dev, sizeof(*limits), GFP_KERNEL);
+	if (!limits)
+		return -ENOMEM;
+
+	sku_tlbv = devm_kmalloc(dev->dev, sku_len, GFP_KERNEL);
+	if (!sku_tlbv) {
+		devm_kfree(dev->dev, limits);
+		return -ENOMEM;
+	}
+
+	while (idx < n_chan) {
+		struct mt7925_tx_power_limit_tlv *tx_power_tlv;
+		int j, msg_len, num_ch;
+		struct sk_buff *skb;
+
+		num_ch = min(3, n_chan - idx);
+		msg_len = sizeof(*tx_power_tlv) + num_ch * sku_len;
+		skb = mt76_mcu_msg_alloc(dev, NULL, msg_len);
+		if (!skb) {
+			err = -ENOMEM;
+			goto out;
+		}
+
+		tx_power_tlv = (struct mt7925_tx_power_limit_tlv *)
+			       skb_put(skb, sizeof(*tx_power_tlv));
+
+		BUILD_BUG_ON(sizeof(dev->alpha2) > sizeof(tx_power_tlv->alpha2));
+		memcpy(tx_power_tlv->alpha2, dev->alpha2, sizeof(dev->alpha2));
+		tx_power_tlv->n_chan = num_ch;
+		tx_power_tlv->last_msg = idx + num_ch == n_chan;
+		tx_power_tlv->tag = cpu_to_le16(0x1);
+		tx_power_tlv->len = cpu_to_le16(sizeof(*tx_power_tlv));
+
+		switch (band) {
+		case NL80211_BAND_2GHZ:
+			tx_power_tlv->band = 1;
+			break;
+		case NL80211_BAND_6GHZ:
+			tx_power_tlv->band = 3;
+			break;
+		default:
+			tx_power_tlv->band = 2;
+			break;
+		}
+
+		for (j = 0; j < num_ch; j++, idx++) {
+			struct ieee80211_channel chan = {
+				.hw_value = ch_list[idx],
+				.band = band,
+			};
+			s8 reg_power, sar_power;
+
+			reg_power = mt76_connac_get_ch_power(phy, &chan,
+							     tx_power);
+			sar_power = mt76_get_sar_power(phy, &chan, reg_power);
+
+			mt76_get_rate_power_limits(phy, &chan, limits,
+						   sar_power);
+
+			sku_tlbv->channel = ch_list[idx];
+
+			mt7925_mcu_build_sku(dev, sku_tlbv->pwr_limit,
+					     limits, band);
+			skb_put_data(skb, sku_tlbv, sku_len);
+		}
+		err = mt76_mcu_skb_send_msg(dev, skb,
+					    MCU_UNI_CMD(SET_POWER_LIMIT),
+					    true);
+		if (err < 0)
+			goto out;
+	}
+
+out:
+	devm_kfree(dev->dev, sku_tlbv);
+	devm_kfree(dev->dev, limits);
+	return err;
+}
+
+static int
+mt7925_mcu_rate_txpower_band(struct mt76_phy *phy, enum nl80211_band band)
+{
 	static const u8 chan_list_2ghz[] = {
 		1, 2,  3,  4,  5,  6,  7,
 		8, 9, 10, 11, 12, 13, 14
@@ -3686,106 +3825,20 @@ mt7925_mcu_rate_txpower_band(struct mt76_phy *phy,
 		209, 211, 213, 215, 217, 219, 221,
 		225, 227, 229, 233
 	};
-	struct mt76_power_limits *limits;
-	struct mt7925_sku_tlv *sku_tlbv;
-	const u8 *ch_list;
 
-	sku_len = sizeof(*sku_tlbv);
-	tx_power = 2 * phy->hw->conf.power_level;
-	if (!tx_power)
-		tx_power = 127;
-
-	if (band == NL80211_BAND_2GHZ) {
-		n_chan = ARRAY_SIZE(chan_list_2ghz);
-		ch_list = chan_list_2ghz;
-		last_ch = chan_list_2ghz[ARRAY_SIZE(chan_list_2ghz) - 1];
-	} else if (band == NL80211_BAND_6GHZ) {
-		n_chan = ARRAY_SIZE(chan_list_6ghz);
-		ch_list = chan_list_6ghz;
-		last_ch = chan_list_6ghz[ARRAY_SIZE(chan_list_6ghz) - 1];
-	} else {
-		n_chan = ARRAY_SIZE(chan_list_5ghz);
-		ch_list = chan_list_5ghz;
-		last_ch = chan_list_5ghz[ARRAY_SIZE(chan_list_5ghz) - 1];
+	switch (band) {
+	case NL80211_BAND_2GHZ:
+		return mt7925_mcu_send_power_channels(phy, band, chan_list_2ghz,
+						      ARRAY_SIZE(chan_list_2ghz));
+	case NL80211_BAND_5GHZ:
+		return mt7925_mcu_send_power_channels(phy, band, chan_list_5ghz,
+						      ARRAY_SIZE(chan_list_5ghz));
+	case NL80211_BAND_6GHZ:
+		return mt7925_mcu_send_power_channels(phy, band, chan_list_6ghz,
+						      ARRAY_SIZE(chan_list_6ghz));
+	default:
+		return -EINVAL;
 	}
-	batch_size = DIV_ROUND_UP(n_chan, batch_len);
-
-	limits = devm_kmalloc(dev->dev, sizeof(*limits), GFP_KERNEL);
-	if (!limits)
-		return -ENOMEM;
-
-	sku_tlbv = devm_kmalloc(dev->dev, sku_len, GFP_KERNEL);
-	if (!sku_tlbv) {
-		devm_kfree(dev->dev, limits);
-		return -ENOMEM;
-	}
-
-	for (i = 0; i < batch_size; i++) {
-		struct mt7925_tx_power_limit_tlv *tx_power_tlv;
-		int j, msg_len, num_ch;
-		struct sk_buff *skb;
-
-		num_ch = i == batch_size - 1 ? n_chan % batch_len : batch_len;
-		msg_len = sizeof(*tx_power_tlv) + num_ch * sku_len;
-		skb = mt76_mcu_msg_alloc(dev, NULL, msg_len);
-		if (!skb) {
-			err = -ENOMEM;
-			goto out;
-		}
-
-		tx_power_tlv = (struct mt7925_tx_power_limit_tlv *)
-			       skb_put(skb, sizeof(*tx_power_tlv));
-
-		BUILD_BUG_ON(sizeof(dev->alpha2) > sizeof(tx_power_tlv->alpha2));
-		memcpy(tx_power_tlv->alpha2, dev->alpha2, sizeof(dev->alpha2));
-		tx_power_tlv->n_chan = num_ch;
-		tx_power_tlv->tag = cpu_to_le16(0x1);
-		tx_power_tlv->len = cpu_to_le16(sizeof(*tx_power_tlv));
-
-		switch (band) {
-		case NL80211_BAND_2GHZ:
-			tx_power_tlv->band = 1;
-			break;
-		case NL80211_BAND_6GHZ:
-			tx_power_tlv->band = 3;
-			break;
-		default:
-			tx_power_tlv->band = 2;
-			break;
-		}
-
-		for (j = 0; j < num_ch; j++, idx++) {
-			struct ieee80211_channel chan = {
-				.hw_value = ch_list[idx],
-				.band = band,
-			};
-			s8 reg_power, sar_power;
-
-			reg_power = mt76_connac_get_ch_power(phy, &chan,
-							     tx_power);
-			sar_power = mt76_get_sar_power(phy, &chan, reg_power);
-
-			mt76_get_rate_power_limits(phy, &chan, limits,
-						   sar_power);
-
-			tx_power_tlv->last_msg = ch_list[idx] == last_ch;
-			sku_tlbv->channel = ch_list[idx];
-
-			mt7925_mcu_build_sku(dev, sku_tlbv->pwr_limit,
-					     limits, band);
-			skb_put_data(skb, sku_tlbv, sku_len);
-		}
-		err = mt76_mcu_skb_send_msg(dev, skb,
-					    MCU_UNI_CMD(SET_POWER_LIMIT),
-					    true);
-		if (err < 0)
-			goto out;
-	}
-
-out:
-	devm_kfree(dev->dev, sku_tlbv);
-	devm_kfree(dev->dev, limits);
-	return err;
 }
 
 int mt7925_mcu_set_rate_txpower(struct mt76_phy *phy)

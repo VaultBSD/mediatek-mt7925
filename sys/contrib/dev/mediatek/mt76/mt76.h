@@ -2057,6 +2057,51 @@ mt76_get_page_pool_buf(struct mt76_queue *q, u32 *offset, u32 size)
 }
 #endif
 
+static inline u32
+mt76_channel_to_frequency(u32 chan, enum nl80211_band band)
+{
+	switch (band) {
+	case NL80211_BAND_2GHZ:
+		if (chan == 14)
+			return 2484;
+		if (chan >= 1 && chan < 14)
+			return 2407 + chan * 5;
+		return 0;
+	case NL80211_BAND_5GHZ:
+		if (chan >= 182 && chan <= 196)
+			return 4000 + chan * 5;
+		if (chan >= 1 && chan <= 177)
+			return 5000 + chan * 5;
+		return 0;
+	case NL80211_BAND_6GHZ:
+		if (chan == 2)
+			return 5935;
+		if (chan >= 1 && chan <= 233)
+			return 5950 + chan * 5;
+		return 0;
+	default:
+		return 0;
+	}
+}
+
+static inline u32
+mt76_frequency_to_channel(u32 freq)
+{
+	if (freq == 2484)
+		return 14;
+	if (freq >= 2412 && freq < 2484)
+		return (freq - 2407) / 5;
+	if (freq >= 4910 && freq <= 4980)
+		return (freq - 4000) / 5;
+	if (freq >= 5005 && freq < 5900)
+		return (freq - 5000) / 5;
+	if (freq == 5935)
+		return 2;
+	if (freq >= 5955 && freq <= 7115)
+		return (freq - 5950) / 5;
+	return 0;
+}
+
 static inline void mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked)
 {
 	spin_lock_bh(&dev->token_lock);

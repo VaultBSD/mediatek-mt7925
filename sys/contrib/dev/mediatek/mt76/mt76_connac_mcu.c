@@ -1491,8 +1491,8 @@ int mt76_connac_mcu_uni_set_chctx(struct mt76_phy *phy, struct mt76_vif_link *mv
 			.tag = cpu_to_le16(UNI_BSS_INFO_RLM),
 			.len = cpu_to_le16(sizeof(struct rlm_tlv)),
 			.control_channel = chandef->chan->hw_value,
-			.center_chan = ieee80211_frequency_to_channel(freq1),
-			.center_chan2 = ieee80211_frequency_to_channel(freq2),
+			.center_chan = mt76_frequency_to_channel(freq1),
+			.center_chan2 = mt76_frequency_to_channel(freq2),
 			.tx_streams = hweight8(phy->antenna_mask),
 			.ht_op_info = 4, /* set HT 40M allowed */
 			.rx_streams = phy->chainmask,

@@ -1321,6 +1321,23 @@ void mt7925_mlo_pm_work(struct work_struct *work)
 					    mt7925_mlo_pm_iter, dev);
 }
 
+static struct tlv *mt7925_scan_next_tlv(struct sk_buff *skb)
+{
+	struct tlv *tlv = (struct tlv *)skb->data;
+	unsigned int len;
+
+	if (skb->len < sizeof(*tlv))
+		return NULL;
+	len = le16_to_cpu(tlv->len);
+	if (len < sizeof(*tlv) || len > skb->len)
+		return NULL;
+	if (le16_to_cpu(tlv->tag) == UNI_EVENT_SCAN_DONE_CHNLINFO &&
+	    len < sizeof(*tlv) + sizeof(struct mt7925_mcu_scan_chinfo_event))
+		return NULL;
+	skb_pull(skb, len);
+	return tlv;
+}
+
 void mt7925_scan_work(struct work_struct *work)
 {
 	struct mt792x_phy *phy;
@@ -1331,7 +1348,6 @@ void mt7925_scan_work(struct work_struct *work)
 	while (true) {
 		struct sk_buff *skb;
 		struct tlv *tlv;
-		int tlv_len;
 
 		spin_lock_bh(&phy->dev->mt76.lock);
 		skb = __skb_dequeue(&phy->scan_event_list);
@@ -1340,11 +1356,13 @@ void mt7925_scan_work(struct work_struct *work)
 		if (!skb)
 			break;
 
+		if (skb->len < sizeof(struct mt7925_mcu_rxd) + 4) {
+			dev_kfree_skb(skb);
+			continue;
+		}
 		skb_pull(skb, sizeof(struct mt7925_mcu_rxd) + 4);
-		tlv = (struct tlv *)skb->data;
-		tlv_len = skb->len;
 
-		while (tlv_len > 0 && le16_to_cpu(tlv->len) <= tlv_len) {
+		while ((tlv = mt7925_scan_next_tlv(skb)) != NULL) {
 			struct mt7925_mcu_scan_chinfo_event *evt;
 
 			switch (le16_to_cpu(tlv->tag)) {
@@ -1368,9 +1386,6 @@ void mt7925_scan_work(struct work_struct *work)
 			default:
 				break;
 			}
-
-			tlv_len -= le16_to_cpu(tlv->len);
-			tlv = (struct tlv *)((char *)(tlv) + le16_to_cpu(tlv->len));
 		}
 
 		dev_kfree_skb(skb);

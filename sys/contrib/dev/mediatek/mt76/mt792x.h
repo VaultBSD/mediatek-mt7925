@@ -354,7 +354,7 @@ mt792x_get_status_freq_info(struct mt76_rx_status *status, u8 chfreq)
 	} else {
 		status->band = NL80211_BAND_2GHZ;
 	}
-	status->freq = ieee80211_channel_to_frequency(chfreq, status->band);
+	status->freq = mt76_channel_to_frequency(chfreq, status->band);
 }
 
 static inline bool mt792x_dma_need_reinit(struct mt792x_dev *dev)

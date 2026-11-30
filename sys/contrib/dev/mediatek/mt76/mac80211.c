@@ -1853,7 +1853,7 @@ int mt76_get_sar_power(struct mt76_phy *phy,
 	if (power > 127 || power < -127)
 		power = 127;
 
-	freq = ieee80211_channel_to_frequency(chan->hw_value, chan->band);
+	freq = mt76_channel_to_frequency(chan->hw_value, chan->band);
 	for (i = 0 ; i < capa->num_freq_ranges; i++) {
 		if (phy->frp[i].range &&
 		    freq >= phy->frp[i].range->start_freq &&
