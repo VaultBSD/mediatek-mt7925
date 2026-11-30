@@ -1,0 +1,4 @@
+Out-of-tree FreeBSD kernel modules (mt76_core.ko, if_mt7925.ko,
+ng_ubt_mtk.ko, and mt7925_bt_fw.ko) and bundled firmware providing
+Wi-Fi (PCIe 14c3:0717 / 14c3:7925) and Bluetooth (USB 0e8d:0717)
+support for MediaTek MT7925 (RZ717) adapters on stock FreeBSD 15.x.
