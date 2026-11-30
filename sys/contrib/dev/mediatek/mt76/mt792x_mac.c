@@ -18,6 +18,12 @@ void mt792x_mac_work(struct work_struct *work)
 					       mac_work.work);
 	phy = mphy->priv;
 
+#if defined(__FreeBSD__)
+	if (test_bit(MT76_REMOVED, &mphy->state) ||
+	    !test_bit(MT76_STATE_RUNNING, &mphy->state))
+		return;
+#endif
+
 	mt792x_mutex_acquire(phy->dev);
 
 	mt76_update_survey(mphy);
@@ -30,6 +36,11 @@ void mt792x_mac_work(struct work_struct *work)
 	mt792x_mutex_release(phy->dev);
 
 	mt76_tx_status_check(mphy->dev, false);
+#if defined(__FreeBSD__)
+	if (test_bit(MT76_REMOVED, &mphy->state) ||
+	    !test_bit(MT76_STATE_RUNNING, &mphy->state))
+		return;
+#endif
 	ieee80211_queue_delayed_work(phy->mt76->hw, &mphy->mac_work,
 				     MT792x_WATCHDOG_TIME);
 }

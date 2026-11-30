@@ -70,6 +70,11 @@ void mt76_connac_power_save_sched(struct mt76_phy *phy,
 	if (!pm->enable)
 		return;
 
+#if defined(__FreeBSD__)
+	if (test_bit(MT76_REMOVED, &phy->state))
+		return;
+#endif
+
 	if (pm->suspended)
 		return;
 

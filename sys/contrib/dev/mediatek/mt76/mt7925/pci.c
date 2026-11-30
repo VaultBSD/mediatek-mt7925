@@ -54,6 +54,61 @@ static int mt7925e_init_reset(struct mt792x_dev *dev)
 #endif
 }
 
+#if defined(__FreeBSD__)
+static void
+mt7925_bsd_cancel_dwork(struct delayed_work *dwork)
+{
+	cancel_delayed_work_sync(dwork);
+	callout_drain(&dwork->timer.callout);
+}
+
+static void
+mt7925_bsd_purge_queue(struct mt792x_dev *dev, struct sk_buff_head *q)
+{
+	struct sk_buff *skb;
+
+	while (true) {
+		spin_lock_bh(&dev->mt76.lock);
+		skb = __skb_dequeue(q);
+		spin_unlock_bh(&dev->mt76.lock);
+		if (!skb)
+			break;
+		dev_kfree_skb(skb);
+	}
+}
+
+static void
+mt7925_bsd_cancel_works(struct mt792x_dev *dev)
+{
+	struct delayed_work *dworks[] = {
+		&dev->mphy.mac_work,
+		&dev->phy.scan_work,
+		&dev->pm.ps_work,
+		&dev->mlo_pm_work,
+		&dev->coredump.work,
+		&dev->mt76.scan_work,
+		&dev->mt76.phy.roc_work,
+	};
+	int i;
+
+	dev->pm.enable = false;
+	clear_bit(MT76_STATE_RUNNING, &dev->mphy.state);
+
+	cancel_work_sync(&dev->init_work);
+	cancel_work_sync(&dev->reset_work);
+	cancel_work_sync(&dev->pm.wake_work);
+	cancel_work_sync(&dev->phy.roc_work);
+#if IS_ENABLED(CONFIG_IPV6)
+	cancel_work_sync(&dev->ipv6_ns_work);
+#endif
+	timer_delete_sync(&dev->phy.roc_timer);
+	callout_drain(&dev->phy.roc_timer.callout);
+
+	for (i = 0; i < ARRAY_SIZE(dworks); i++)
+		mt7925_bsd_cancel_dwork(dworks[i]);
+}
+#endif
+
 static void mt7925e_unregister_device(struct mt792x_dev *dev)
 {
 	struct ieee80211_hw *hw = mt76_hw(dev);
@@ -63,10 +118,16 @@ static void mt7925e_unregister_device(struct mt792x_dev *dev)
 
 #if defined(__FreeBSD__)
 	mt76_unregister_device(&dev->mt76);
+	mt7925_bsd_cancel_works(dev);
 	mt7925_tx_token_put(dev);
 	/* Checked detach has already paused TX and drained NAPI. */
 	mt76_dma_cleanup_paused(&dev->mt76);
 	skb_queue_purge(&dev->mt76.mcu.res_q);
+	mt7925_bsd_purge_queue(dev, &dev->phy.scan_event_list);
+	mt7925_bsd_purge_queue(dev, &dev->coredump.msg_list);
+#if IS_ENABLED(CONFIG_IPV6)
+	skb_queue_purge(&dev->ipv6_ns_list);
+#endif
 #else
 	int i;
 	struct mt76_connac_pm *pm = &dev->pm;
@@ -747,11 +808,8 @@ mt7925_bsd_quiesce(struct pci_dev *pdev)
 	int error;
 
 	if (!test_and_set_bit(MT76_REMOVED, &mdev->phy.state)) {
-		cancel_work_sync(&dev->init_work);
 		ieee80211_stop_queues(mdev->hw);
-		cancel_work_sync(&dev->reset_work);
-		cancel_delayed_work_sync(&dev->pm.ps_work);
-		cancel_work_sync(&dev->pm.wake_work);
+		mt7925_bsd_cancel_works(dev);
 	}
 	mutex_lock(&mdev->mutex);
 	error = mt7925e_dma_pause(dev);

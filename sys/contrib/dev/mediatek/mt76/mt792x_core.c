@@ -160,6 +160,21 @@ void mt792x_stop(struct ieee80211_hw *hw, bool suspend)
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 	struct mt792x_phy *phy = mt792x_hw_phy(hw);
 
+#if defined(__FreeBSD__)
+	clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+	cancel_delayed_work_sync(&phy->mt76->mac_work);
+	cancel_delayed_work_sync(&phy->scan_work);
+	cancel_delayed_work_sync(&dev->pm.ps_work);
+	cancel_work_sync(&dev->pm.wake_work);
+	cancel_work_sync(&dev->reset_work);
+	cancel_delayed_work_sync(&dev->mlo_pm_work);
+	cancel_delayed_work_sync(&dev->coredump.work);
+	timer_delete_sync(&phy->roc_timer);
+	cancel_work_sync(&phy->roc_work);
+	mt76_connac_free_pending_tx_skbs(&dev->pm, NULL);
+	return;
+#endif
+
 	cancel_delayed_work_sync(&phy->mt76->mac_work);
 
 	cancel_delayed_work_sync(&dev->pm.ps_work);

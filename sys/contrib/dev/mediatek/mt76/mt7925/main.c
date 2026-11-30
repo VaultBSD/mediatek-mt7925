@@ -1316,6 +1316,11 @@ void mt7925_mlo_pm_work(struct work_struct *work)
 					      mlo_pm_work.work);
 	struct ieee80211_hw *hw = mt76_hw(dev);
 
+#if defined(__FreeBSD__)
+	if (test_bit(MT76_REMOVED, &dev->mphy.state))
+		return;
+#endif
+
 	ieee80211_iterate_active_interfaces(hw,
 					    IEEE80211_IFACE_ITER_RESUME_ALL,
 					    mt7925_mlo_pm_iter, dev);
@@ -1355,6 +1360,13 @@ void mt7925_scan_work(struct work_struct *work)
 
 		if (!skb)
 			break;
+
+#if defined(__FreeBSD__)
+		if (test_bit(MT76_REMOVED, &phy->mt76->state)) {
+			dev_kfree_skb(skb);
+			continue;
+		}
+#endif
 
 		if (skb->len < sizeof(struct mt7925_mcu_rxd) + 4) {
 			dev_kfree_skb(skb);

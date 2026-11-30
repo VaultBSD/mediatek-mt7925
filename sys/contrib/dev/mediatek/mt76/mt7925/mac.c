@@ -1351,6 +1351,22 @@ void mt7925_coredump_work(struct work_struct *work)
 	dev = (struct mt792x_dev *)container_of(work, struct mt792x_dev,
 						coredump.work.work);
 
+#if defined(__FreeBSD__)
+	if (test_bit(MT76_REMOVED, &dev->mphy.state)) {
+		struct sk_buff *skb;
+
+		while (true) {
+			spin_lock_bh(&dev->mt76.lock);
+			skb = __skb_dequeue(&dev->coredump.msg_list);
+			spin_unlock_bh(&dev->mt76.lock);
+			if (!skb)
+				break;
+			dev_kfree_skb(skb);
+		}
+		return;
+	}
+#endif
+
 	if (time_is_after_jiffies(dev->coredump.last_activity +
 				  4 * MT76_CONNAC_COREDUMP_TIMEOUT)) {
 		queue_delayed_work(dev->mt76.wq, &dev->coredump.work,

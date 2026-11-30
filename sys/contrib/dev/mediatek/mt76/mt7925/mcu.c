@@ -428,6 +428,13 @@ mt7925_mcu_scan_event(struct mt792x_dev *dev, struct sk_buff *skb)
 	struct mt76_phy *mphy = &dev->mt76.phy;
 	struct mt792x_phy *phy = mphy->priv;
 
+#if defined(__FreeBSD__)
+	if (test_bit(MT76_REMOVED, &mphy->state)) {
+		dev_kfree_skb(skb);
+		return;
+	}
+#endif
+
 	spin_lock_bh(&dev->mt76.lock);
 	__skb_queue_tail(&phy->scan_event_list, skb);
 	spin_unlock_bh(&dev->mt76.lock);
