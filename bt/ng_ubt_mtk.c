@@ -85,35 +85,77 @@ mtk_probe(device_t dev)
     return BUS_PROBE_DEFAULT;
 }
 
+struct mtk_softc {
+    struct ubt_softc sc_ubt;
+    struct usb_device *sc_udev;
+    uint8_t sc_iface;
+};
+
 static int
-mtk_attach(device_t dev)
+mtk_with_intr(struct usb_device *udev, uint8_t iface,
+    int (*fn)(const struct mt7925_io *, const void *, size_t),
+    const void *arg, size_t len)
 {
-    struct usb_attach_arg *uaa = device_get_ivars(dev);
-    const struct firmware *fw;
     struct usb_xfer *xfer = NULL;
     struct mtx mutex = {0};
-    struct mt7925_io io = {uaa->device, mtk_ctrl, mtk_sleep};
-    uint8_t iface = uaa->info.bIfaceIndex;
+    struct mt7925_io io = {udev, mtk_ctrl, mtk_sleep};
     int error;
 
-    fw = firmware_get("mt7925_bt");
-    if (fw == NULL) {
-        device_printf(dev, "load mt7925_bt_fw.ko before ng_ubt_mtk.ko\n");
-        return ENOENT;
-    }
     mtx_init(&mutex, "mt7925 firmware", NULL, MTX_DEF);
-    error = usbd_transfer_setup(uaa->device, &iface, &xfer,
+    error = usbd_transfer_setup(udev, &iface, &xfer,
         &mtk_intr_config, 1, NULL, &mutex);
     if (error == USB_ERR_NORMAL_COMPLETION) {
         mtx_lock(&mutex);
         usbd_transfer_start(xfer);
         mtx_unlock(&mutex);
-        error = mt7925_setup(&io, fw->data, fw->datasize);
+        error = fn(&io, arg, len);
     } else {
         error = EIO;
     }
     usbd_transfer_unsetup(&xfer, 1);
     mtx_destroy(&mutex);
+    return error;
+}
+
+static int
+mtk_run_setup(const struct mt7925_io *io, const void *data, size_t size)
+{
+    return mt7925_setup(io, data, size);
+}
+
+static int
+mtk_run_power_off(const struct mt7925_io *io, const void *data __unused,
+    size_t size __unused)
+{
+    return mt7925_power_off(io);
+}
+
+static void
+mtk_power_off_udev(struct usb_device *udev, uint8_t iface)
+{
+    if (udev != NULL)
+        /* Keep interrupt IN open so the WMT acknowledgement drains cleanly. */
+        (void)mtk_with_intr(udev, iface, mtk_run_power_off, NULL, 0);
+}
+
+static int
+mtk_attach(device_t dev)
+{
+    struct mtk_softc *sc = device_get_softc(dev);
+    struct usb_attach_arg *uaa = device_get_ivars(dev);
+    const struct firmware *fw;
+    uint8_t iface = uaa->info.bIfaceIndex;
+    int error;
+
+    sc->sc_udev = NULL;
+    sc->sc_iface = 0;
+    fw = firmware_get("mt7925_bt");
+    if (fw == NULL) {
+        device_printf(dev, "load mt7925_bt_fw.ko before ng_ubt_mtk.ko\n");
+        return ENOENT;
+    }
+    error = mtk_with_intr(uaa->device, iface, mtk_run_setup,
+        fw->data, fw->datasize);
     firmware_put(fw, FIRMWARE_UNLOAD);
     if (error) {
         device_printf(dev, "MT7925 firmware initialization failed: %d\n", error);
@@ -123,9 +165,11 @@ mtk_attach(device_t dev)
     error = ((device_attach_t *)kobj_lookup_method(&ubt_driver, NULL,
         &device_attach_desc)->func)(dev);
     if (error != 0) {
-        (void)mt7925_power_off(&io);
+        mtk_power_off_udev(uaa->device, iface);
         return error;
     }
+    sc->sc_udev = uaa->device;
+    sc->sc_iface = iface;
     /* Interface 2 is the same controller's additional ISO transport. */
     if (usbd_get_iface(uaa->device, 2) != NULL)
         usbd_set_parent_iface(uaa->device, 2, uaa->info.bIfaceIndex);
@@ -135,25 +179,26 @@ mtk_attach(device_t dev)
 static int
 mtk_detach(device_t dev)
 {
-    struct usb_attach_arg *uaa = device_get_ivars(dev);
-    struct mt7925_io io = {uaa->device, mtk_ctrl, mtk_sleep};
+    struct mtk_softc *sc = device_get_softc(dev);
+    struct usb_device *udev = sc->sc_udev;
+    uint8_t iface = sc->sc_iface;
     int error;
 
+    sc->sc_udev = NULL;
     error = ((device_detach_t *)kobj_lookup_method(&ubt_driver, NULL,
         &device_detach_desc)->func)(dev);
-    /* Detach must succeed even if an unplugged controller rejects power-off. */
+    /* USB stack clears device ivars after attach, so use saved udev. */
     if (error == 0)
-        (void)mt7925_power_off(&io);
+        mtk_power_off_udev(udev, iface);
     return error;
 }
 
 static int
 mtk_shutdown(device_t dev)
 {
-    struct usb_attach_arg *uaa = device_get_ivars(dev);
-    struct mt7925_io io = {uaa->device, mtk_ctrl, mtk_sleep};
-    /* Shutdown is best effort: unplugged controllers must not prevent halt. */
-    (void)mt7925_power_off(&io);
+    struct mtk_softc *sc = device_get_softc(dev);
+
+    mtk_power_off_udev(sc->sc_udev, sc->sc_iface);
     return 0;
 }
 
@@ -165,7 +210,7 @@ static device_method_t mtk_methods[] = {
     DEVMETHOD_END
 };
 DEFINE_CLASS_1(ubt, ubt_mtk_driver, mtk_methods,
-    sizeof(struct ubt_softc), ubt_driver);
+    sizeof(struct mtk_softc), ubt_driver);
 DRIVER_MODULE(ng_ubt_mtk, uhub, ubt_mtk_driver, 0, 0);
 MODULE_VERSION(ng_ubt_mtk, 1);
 MODULE_DEPEND(ng_ubt_mtk, ng_ubt, NG_BLUETOOTH_VERSION,

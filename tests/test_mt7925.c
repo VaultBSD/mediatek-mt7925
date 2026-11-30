@@ -15,10 +15,10 @@
 #endif
 
 struct fake {
-    unsigned calls, fail_at, short_at, queries, blocks, sleeps;
-    unsigned busy, empty, empty_forever, data_busy, already;
-    int event_byte, event_value, event_size, func_size, invalid;
-    uint32_t chip, version;
+    unsigned calls, fail_at, short_at, queries, blocks, sleeps, resets;
+    unsigned busy, empty, empty_forever, data_busy, already, rst_wait, rst_forever;
+    int event_byte, event_value, event_size, func_size, invalid, clear_on_reset;
+    uint32_t chip, version, chip_after_reset, connv3;
     uint8_t op, flag;
 };
 
@@ -50,13 +50,28 @@ static int ctrl(void *ctx, uint8_t type, uint8_t request, uint16_t value,
         assert(reg == 0x70010200 || reg == 0x80021004);
         put32(data, reg == 0x70010200 ? f->chip : f->version);
     } else if (type == 0xde) {
-        assert(request == 1 && reg == 0x18011100 && length == 4);
-        put32(data, 0x80);
+        assert(request == 1 && length == 4);
+        if (reg == 0x18011100)
+            put32(data, 0x80);
+        else if (reg == 0x70028610)
+            put32(data, f->connv3);
+        else if (reg == 0x70002510) {
+            if (f->rst_wait && !f->rst_forever) f->rst_wait--;
+            put32(data, (f->rst_wait || f->rst_forever) ? 0 : 0x100);
+        } else {
+            assert(reg == 0x74000024 || reg == 0x74000308);
+            put32(data, 0);
+        }
     } else if (type == 0x5e) {
         assert(request == 2 && length == 4);
         if (reg == 0x18011100)
             assert(data[0] == 0x82);
-        else {
+        else if (reg == 0x70028610) {
+            f->connv3 = (uint32_t)data[0] | (uint32_t)data[1] << 8 |
+                (uint32_t)data[2] << 16 | (uint32_t)data[3] << 24;
+        } else if (reg == 0x74000024 || reg == 0x74000308) {
+            assert(data[0] == 0xff && data[1] == 0 && data[2] == 0 && data[3] == 0);
+        } else {
             assert(reg == 0x74011890);
             assert(data[0] == 1 && data[1] == 0 && data[2] == 1 && data[3] == 0);
         }
@@ -116,11 +131,32 @@ static int run(struct fake *f, const uint8_t *fw, size_t size)
     return mt7925_setup(&io, fw, size);
 }
 
+static int wrap_ctrl(void *ctx, uint8_t type, uint8_t request, uint16_t value,
+    uint16_t index, uint8_t *data, uint16_t length, uint16_t *actual)
+{
+    struct fake *f = ctx;
+    uint32_t reg = (uint32_t)value << 16 | index;
+    int err = ctrl(ctx, type, request, value, index, data, length, actual);
+    if (!err && type == 0xde && request == 1 && reg == 0x70002510 &&
+        (data[1] & 1)) {
+        f->resets++;
+        if (f->clear_on_reset) {
+            f->empty_forever = 0;
+            f->event_byte = -1;
+            f->event_size = -1;
+            if (f->chip_after_reset)
+                f->chip = f->chip_after_reset;
+        }
+    }
+    return err;
+}
+
 static int test_cases(void)
 {
     uint8_t fw[889] = {0}, bad[sizeof(fw)];
     struct fake f = {0};
-    unsigned calls, i, j;
+    struct mt7925_io rio = {&f, wrap_ctrl, nap};
+    unsigned calls, rcalls, i, j;
     put32(fw + 44, 3);
     put32(fw + 100, 288); put32(fw + 112, 600);
     put32(fw + 228, 888); put32(fw + 240, 1);
@@ -145,10 +181,12 @@ static int test_cases(void)
     calls = f.calls;
     /* Every USB transfer must propagate failure and reject a short transfer. */
     for (i = 1; i <= calls; i++) {
+        int rc;
         f = fresh(); f.fail_at = i;
         assert(run(&f, fw, sizeof(fw)) == EIO);
         f = fresh(); f.short_at = i;
-        assert(run(&f, fw, sizeof(fw)) != 0);
+        rc = mt7925_setup(&rio, fw, sizeof(fw));
+        assert(rc != 0 || f.resets == 1);
     }
     f = fresh(); f.chip = 0x7961; assert(run(&f, fw, sizeof(fw)) == ENODEV);
     f = fresh(); f.version = 1; assert(run(&f, fw, sizeof(fw)) == ENODEV);
@@ -158,7 +196,14 @@ static int test_cases(void)
     assert(run(&f, fw, sizeof(fw)) == 0 && f.sleeps == 4);
     f = fresh(); f.busy = 20; assert(run(&f, fw, sizeof(fw)) == EBUSY);
     f = fresh(); f.empty_forever = 1;
-    assert(run(&f, fw, sizeof(fw)) == ETIMEDOUT && f.calls <= 110);
+    assert(mt7925_setup(&rio, fw, sizeof(fw)) == ETIMEDOUT && f.resets == 1);
+    f = fresh(); f.empty_forever = 1; f.clear_on_reset = 1; f.rst_wait = 2;
+    assert(mt7925_setup(&rio, fw, sizeof(fw)) == 0 && f.resets == 1);
+    f = fresh(); f.event_byte = 0; f.event_value = 0xff; f.clear_on_reset = 1;
+    f.chip_after_reset = 0x7961;
+    assert(mt7925_setup(&rio, fw, sizeof(fw)) == ENODEV && f.resets == 1);
+    f = fresh(); f.event_byte = 0; f.event_value = 0xff; f.rst_forever = 1;
+    assert(mt7925_setup(&rio, fw, sizeof(fw)) == ETIMEDOUT);
     f = fresh(); f.data_busy = 1; assert(run(&f, fw, sizeof(fw)) == EIO);
     for (i = 0; i < 7; i++) {
         f = fresh(); f.event_byte = i; f.event_value = 0xff;
@@ -169,6 +214,16 @@ static int test_cases(void)
         f = fresh(); f.event_size = i;
         assert(run(&f, fw, sizeof(fw)) != 0);
     }
+    f = fresh(); assert(mt7925_subsys_reset(&rio) == 0);
+    rcalls = f.calls;
+    for (i = 1; i <= rcalls; i++) {
+        f = fresh(); f.fail_at = i;
+        assert(mt7925_subsys_reset(&rio) == EIO);
+        f = fresh(); f.short_at = i;
+        assert(mt7925_subsys_reset(&rio) != 0);
+    }
+    f = fresh(); f.rst_forever = 1;
+    assert(mt7925_subsys_reset(&rio) == ETIMEDOUT);
     for (j = 0; j < 6; j++) {
         struct mt7925_io io;
         f = fresh();

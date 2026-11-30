@@ -31,6 +31,11 @@
 #define FW_VERSION 0x80021004u
 #define SLEEP_PROTECTION 0x18011100u
 #define ENDPOINT_RESET 0x74011890u
+#define BT_MISC 0x70002510u
+#define BT_RST_DONE 0x00000100u
+#define BT_RESET_CONNV3 0x70028610u
+#define UDMA_INT_STA_BT 0x74000024u
+#define UDMA_INT_STA_BT1 0x74000308u
 
 static uint32_t
 get32(const uint8_t *p)
@@ -149,17 +154,12 @@ wmt(const struct mt7925_io *io, uint8_t op, uint8_t flag,
     return ETIMEDOUT;
 }
 
-int
-mt7925_setup(const struct mt7925_io *io, const uint8_t *fw, size_t size)
+static int
+check_identity(const struct mt7925_io *io)
 {
-    uint32_t chip, version, count, i, offset, left, sent;
-    uint8_t query[53], status = 0, flag, on = 1;
-    unsigned retry;
+    uint32_t chip, version;
     int error;
 
-    error = mt7925_validate(fw, size);
-    if (error)
-        return error;
     error = reg_read(io, CHIP_ID, 0, &chip);
     if (error)
         return error;
@@ -171,6 +171,17 @@ mt7925_setup(const struct mt7925_io *io, const uint8_t *fw, size_t size)
     /* The bundled firmware is specifically the _1_1 ROM variant. */
     if ((version & 0xff) != 0)
         return ENODEV;
+    return 0;
+}
+
+static int
+setup_firmware(const struct mt7925_io *io, const uint8_t *fw)
+{
+    uint32_t count, i, offset, left, sent;
+    uint8_t query[53], status = 0, flag, on = 1;
+    unsigned retry;
+    int error;
+
     error = bypass_sleep(io);
     if (error)
         return error;
@@ -214,6 +225,80 @@ mt7925_setup(const struct mt7925_io *io, const uint8_t *fw, size_t size)
         return error;
     error = reg_write(io, ENDPOINT_RESET, 0x00010001);
     return error ? error : wmt(io, 6, 0, &on, 1, &status);
+}
+
+int
+mt7925_subsys_reset(const struct mt7925_io *io)
+{
+    static const uint32_t int_regs[2] = {UDMA_INT_STA_BT, UDMA_INT_STA_BT1};
+    uint32_t value;
+    unsigned i, retry;
+    int error;
+
+    error = reg_read(io, BT_RESET_CONNV3, 1, &value);
+    if (error)
+        return error;
+    error = reg_write(io, BT_RESET_CONNV3, value | (1u << 5));
+    if (error)
+        return error;
+    error = reg_read(io, BT_RESET_CONNV3, 1, &value);
+    if (error)
+        return error;
+    value = (value & 0xffff00ffu) | (1u << 13);
+    error = reg_write(io, BT_RESET_CONNV3, value);
+    if (error)
+        return error;
+    error = reg_write(io, ENDPOINT_RESET, 0x00010001u);
+    if (error)
+        return error;
+    error = reg_read(io, BT_RESET_CONNV3, 1, &value);
+    if (error)
+        return error;
+    error = reg_write(io, BT_RESET_CONNV3, value | 1u);
+    if (error)
+        return error;
+    for (i = 0; i < 2; i++) {
+        error = reg_write(io, int_regs[i], 0x000000ffu);
+        if (error)
+            return error;
+        error = reg_read(io, int_regs[i], 1, &value);
+        if (error)
+            return error;
+    }
+    io->sleep_ms(io->ctx, 100);
+    for (retry = 0; retry < 50; retry++) {
+        error = reg_read(io, BT_MISC, 1, &value);
+        if (error)
+            return error;
+        if (value & BT_RST_DONE)
+            return 0;
+        io->sleep_ms(io->ctx, 20);
+    }
+    return ETIMEDOUT;
+}
+
+int
+mt7925_setup(const struct mt7925_io *io, const uint8_t *fw, size_t size)
+{
+    int error;
+
+    error = mt7925_validate(fw, size);
+    if (error)
+        return error;
+    error = check_identity(io);
+    if (error)
+        return error;
+    error = setup_firmware(io, fw);
+    if (error == EPROTO || error == ETIMEDOUT) {
+        int reset_err = mt7925_subsys_reset(io);
+        if (reset_err)
+            return reset_err;
+        reset_err = check_identity(io);
+        if (reset_err)
+            return reset_err;
+        error = setup_firmware(io, fw);
+    }
+    return error;
 }
 
 int

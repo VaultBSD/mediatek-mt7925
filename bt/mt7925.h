@@ -19,4 +19,5 @@ struct mt7925_io {
 int mt7925_validate(const uint8_t *, size_t);
 int mt7925_setup(const struct mt7925_io *, const uint8_t *, size_t);
 int mt7925_power_off(const struct mt7925_io *);
+int mt7925_subsys_reset(const struct mt7925_io *);
 #endif

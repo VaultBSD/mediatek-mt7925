@@ -9,7 +9,9 @@ extern void exit(int) __dead2;
     }									\
 } while (0)
 
+static struct mtk_softc softc;
 static struct usb_attach_arg args;
+static void *ivars = &args;
 static struct usb_interface auxiliary;
 static const uint8_t firmware_data[] = {0x5a};
 static const struct firmware firmware = {
@@ -28,7 +30,8 @@ struct kobjop_desc device_detach_desc;
 struct kobjop_desc device_probe_desc;
 struct kobjop_desc device_shutdown_desc;
 
-void *device_get_ivars(device_t dev __unused) { return &args; }
+void *device_get_softc(device_t dev __unused) { return &softc; }
+void *device_get_ivars(device_t dev __unused) { return ivars; }
 int device_printf(device_t dev __unused, const char *fmt __unused, ...) { return 0; }
 
 const struct firmware *firmware_get(const char *name)
@@ -214,12 +217,21 @@ int main(void)
     CHECK(mtk_attach(NULL) == 0 && parents == 0);
     if2 = 1;
     CHECK(mtk_attach(NULL) == 0 && parents == 1);
-    CHECK(starts == 4 && stops == 5 && releases == 5 && active_mutex == NULL);
+    CHECK(starts == 5 && stops == 6 && releases == 5 && active_mutex == NULL);
+    /* Real USB stack clears device ivars right after attach returns. */
+    ivars = NULL;
     detach_result = EBUSY;
     CHECK(mtk_detach(NULL) == EBUSY && power_offs == 1);
     detach_result = 0;
-    CHECK(mtk_detach(NULL) == 0 && power_offs == 2);
-    CHECK(mtk_shutdown(NULL) == 0 && power_offs == 3);
+    CHECK(mtk_detach(NULL) == 0 && power_offs == 1);
+    CHECK(mtk_shutdown(NULL) == 0 && power_offs == 1);
+    ivars = &args;
+    if2 = 0;
+    CHECK(mtk_attach(NULL) == 0 && parents == 1);
+    ivars = NULL;
+    CHECK(mtk_shutdown(NULL) == 0 && power_offs == 2);
+    CHECK(mtk_detach(NULL) == 0 && power_offs == 3);
+    CHECK(starts == 8 && stops == 9);
     printf("PASS: probe filters, USB completion and errors, attachment cleanup, detach, shutdown\n");
     return 0;
 }
