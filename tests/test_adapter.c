@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: ISC */
-#include "../ng_ubt_mtk.c"
+#include "../bt/ng_ubt_mtk.c"
 
 extern void exit(int) __dead2;
 #define CHECK(expr) do {						\

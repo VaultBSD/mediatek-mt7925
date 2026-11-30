@@ -2,7 +2,7 @@
 
 MT76_DRIVER_NAME=	mt76_core
 
-.include <kmod.opts.mk>
+.include "${SYSDIR}/conf/kmod.opts.mk"
 
 KMOD=	${MT76_DRIVER_NAME}
 

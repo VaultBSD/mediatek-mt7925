@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: ISC
-KMOD=ng_ubt_mtk
-SRCS=ng_ubt_mtk.c mt7925.c opt_bus.h opt_usb.h device_if.h bus_if.h usb_if.h
-.include <bsd.kmod.mk>
+# SPDX-License-Identifier: BSD-2-Clause
+.MAKEFLAGS: SYSDIR=${SYSDIR:U/usr/src/sys}
+SUBDIR=	sys/modules/mt76/core sys/modules/mt76/mt7925 bt firmware
+.include <bsd.subdir.mk>

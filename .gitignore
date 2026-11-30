@@ -8,4 +8,7 @@
 opt_*.h
 export_syms
 firmware/mt7925_bt_fw.c
+machine
+x86
+linker.hints
 .test/

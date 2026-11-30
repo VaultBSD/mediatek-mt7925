@@ -5,10 +5,10 @@ set -eu
 cd "$(dirname "$0")/.."
 sysdir=${SYSDIR:-/usr/src/sys}
 mkdir -p .test
-make SYSDIR="$sysdir" device_if.h bus_if.h usb_if.h opt_usb.h
-headers=$(make SYSDIR="$sysdir" -V .OBJDIR)
+make -C bt SYSDIR="$sysdir" device_if.h bus_if.h usb_if.h opt_usb.h
+headers=$(make -C bt SYSDIR="$sysdir" -V .OBJDIR)
 ${CC:-cc} -D_KERNEL -DKLD_MODULE -ffreestanding -O1 -g \
-    -I"$headers" -I"$sysdir" -I"$sysdir/contrib/ck/include" \
+    -I"$headers" -I"$sysdir" -I"$sysdir/contrib/ck/include" -Ibt \
     -Wall -Wextra -Werror -Wno-unused-parameter -Wno-ignored-qualifiers \
     -Wno-missing-field-initializers \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
@@ -18,7 +18,7 @@ ${CC:-cc} -D_KERNEL -DKLD_MODULE -ffreestanding -O1 -g \
 ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
     LLVM_PROFILE_FILE=.test/adapter.profraw .test/test_adapter
 llvm-profdata merge -sparse .test/adapter.profraw -o .test/adapter.profdata
-llvm-cov report .test/test_adapter -instr-profile=.test/adapter.profdata ng_ubt_mtk.c \
+llvm-cov report .test/test_adapter -instr-profile=.test/adapter.profdata bt/ng_ubt_mtk.c \
     > .test/adapter-coverage.txt
 cat .test/adapter-coverage.txt
 awk '/^TOTAL/ {

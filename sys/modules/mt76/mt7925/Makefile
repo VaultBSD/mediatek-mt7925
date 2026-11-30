@@ -2,7 +2,7 @@
 
 MT76_DRIVER_NAME=	mt7925
 
-.include <kmod.opts.mk>
+.include "${SYSDIR}/conf/kmod.opts.mk"
 
 .PATH: ${DEVDIR}
 
