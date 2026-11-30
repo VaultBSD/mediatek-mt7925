@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 sysdir=${SYSDIR:-/usr/src/sys}
 mkdir -p .test
-make SYSDIR="$sysdir" device_if.h bus_if.h usb_if.h
+make SYSDIR="$sysdir" device_if.h bus_if.h usb_if.h opt_usb.h
 headers=$(make SYSDIR="$sysdir" -V .OBJDIR)
 ${CC:-cc} -D_KERNEL -DKLD_MODULE -ffreestanding -O1 -g \
     -I"$headers" -I"$sysdir" -I"$sysdir/contrib/ck/include" \
