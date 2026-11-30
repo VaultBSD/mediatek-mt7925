@@ -2599,6 +2599,7 @@ mt76_connac_mcu_set_wow_ctrl(struct mt76_phy *phy, struct ieee80211_vif *vif,
 				 sizeof(req), true);
 }
 EXPORT_SYMBOL_GPL(mt76_connac_mcu_set_wow_ctrl);
+#endif /* CONFIG_PM */
 
 int mt76_connac_mcu_set_hif_suspend(struct mt76_dev *dev, bool suspend, bool wait_resp)
 {
@@ -2635,6 +2636,8 @@ int mt76_connac_mcu_set_hif_suspend(struct mt76_dev *dev, bool suspend, bool wai
 				 sizeof(req), wait_resp);
 }
 EXPORT_SYMBOL_GPL(mt76_connac_mcu_set_hif_suspend);
+
+#ifdef CONFIG_PM
 
 void mt76_connac_mcu_set_suspend_iter(void *priv, u8 *mac,
 				      struct ieee80211_vif *vif)
