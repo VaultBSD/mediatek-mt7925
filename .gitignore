@@ -9,6 +9,9 @@ opt_*.h
 export_syms
 firmware/mt7925_bt_fw.c
 machine
+!tests/mock_inc/machine/
+!tests/mock_inc/machine/**
 x86
 linker.hints
 .test/
+__pycache__/
