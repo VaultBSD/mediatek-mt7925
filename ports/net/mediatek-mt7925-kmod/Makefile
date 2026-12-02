@@ -1,6 +1,6 @@
 PORTNAME=	mediatek-mt7925-kmod
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.1.1
+DISTVERSION=	0.1.2
 CATEGORIES=	net comms
 
 MAINTAINER=	skynet.vasyl@gmail.com
