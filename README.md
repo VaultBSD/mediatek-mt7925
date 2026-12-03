@@ -1,6 +1,6 @@
 # MediaTek MT7925 (RZ717) Wi-Fi & Bluetooth Drivers for FreeBSD 15.x
 
-Out-of-tree FreeBSD kernel modules, firmware package, and FreeBSD port providing both **Wi-Fi** (`mt76_core.ko` + `if_mt7925.ko`) and **Bluetooth** (`ng_ubt_mtk.ko` + `mt7925_bt_fw.ko`) support for the **MediaTek MT7925 (RZ717)** combo card on unmodified stock **FreeBSD 15.1-RELEASE**, **15.2**, and **`stable/15`**.
+Out-of-tree FreeBSD kernel modules and firmware package providing both **Wi-Fi** (`mt76_core.ko` + `if_mt7925.ko`) and **Bluetooth** (`ng_ubt_mtk.ko` + `mt7925_bt_fw.ko`) support for the **MediaTek MT7925 (RZ717)** combo card on unmodified stock **FreeBSD 15.1-RELEASE**, **15.2**, and **`stable/15`**.
 
 ## Supported Hardware & OS Versions
 
@@ -18,7 +18,6 @@ Out-of-tree FreeBSD kernel modules, firmware package, and FreeBSD port providing
 | [`sys/contrib/dev/mediatek/mt76/`](sys/contrib/dev/mediatek/mt76/) | Patched FreeBSD `mt76` + `mt7925` Wi-Fi sources + native `rx_dma.h` |
 | [`bt/`](bt/) | Builds `ng_ubt_mtk.ko` (`mt7925.c` firmware protocol engine + `ng_ubt_mtk.c` USB HCI adapter) |
 | [`firmware/`](firmware/) | Builds `mt7925_bt_fw.ko` and stores `WIFI_*` / `BT_*` `_1_1` firmware binaries + `LICENCE.mediatek` |
-| [`ports/net/mediatek-mt7925-kmod/`](ports/net/mediatek-mt7925-kmod/) | FreeBSD port installing all 4 `.ko` modules + Wi-Fi firmware |
 | [`tests/`](tests/) | Host & FreeBSD ASan/UBSan/libFuzzer unit suites (`check.sh`, `check-adapter.sh`, `fuzz_mt7925.c`) |
 | [`ISSUES.md`](ISSUES.md) | Tracked hardware/sanitizer bugs and verification records |
 
@@ -37,72 +36,17 @@ Kernel modules require FreeBSD kernel sources matching the exact running kernel 
 
 ---
 
-## Building and Installing via the FreeBSD Port (`ports/net/mediatek-mt7925-kmod`)
+## FreeBSD Port / Package
 
-The FreeBSD port lives under [`ports/net/mediatek-mt7925-kmod/`](ports/net/mediatek-mt7925-kmod/).
+The FreeBSD port (`net/mediatek-mt7925-kmod`) now lives in the [VaultBSD/ports](https://github.com/VaultBSD/ports) tree (`<category>/<portname>`). It is built with poudriere and published to the VaultBSD pkg repository; see https://ports.vaultbsd.org/README.md for how to use it. It installs the four `.ko` modules (`mt76_core.ko`, `if_mt7925.ko`, `ng_ubt_mtk.ko`, `mt7925_bt_fw.ko`) and the Wi-Fi firmware images into `/boot/firmware/mediatek/mt7925/`.
 
-### 1. Fetch the repository (or port + distfile)
-
-Option A — Clone the repository directly onto FreeBSD:
-
-```sh
-git clone https://github.com/VaultBSD/mediatek-mt7925.git
-cd mediatek-mt7925/ports/net/mediatek-mt7925-kmod
-```
-
-Option B — Integrate into `/usr/ports` using a tagged GitHub release tarball:
-
-```sh
-cp -R ports/net/mediatek-mt7925-kmod /usr/ports/net/
-cd /usr/ports/net/mediatek-mt7925-kmod
-make makesum   # When updating DISTVERSION against a published GitHub release tag
-```
-
-*(When building inside a checked-out repo without a published tarball on CDN yet, pass `NO_CHECKSUM=yes` or stage the archive cleanly as described below.)*
-
-### 2. Build, QA, and Install the Port
-
-Using a local source tarball created from a clean repository checkout (`git archive`) or fetched via `GH_ACCOUNT`/`GH_PROJECT`:
-
-```sh
-# Optional: create distfile from the local checkout if offline / pre-tag
-mkdir -p /usr/ports/distfiles
-git -C ../.. archive --format=tar.gz --prefix=VaultBSD-mediatek-mt7925-v0.1.0/ HEAD \
-    -o /usr/ports/distfiles/VaultBSD-mediatek-mt7925-v0.1.0_GH0.tar.gz
-
-# Lint and run full FreeBSD port QA checks
-DEVELOPER=yes portlint -AC
-make NO_CHECKSUM=yes DEVELOPER=yes stage check-plist stage-qa package
-
-# Install the port directly (or install the generated .pkg)
-sudo make NO_CHECKSUM=yes install clean
-# or:
-# sudo pkg add -f work/pkg/mediatek-mt7925-kmod-*.pkg
-```
-
-The port installs:
-- Kernel modules into `KMODDIR` (typically `/boot/modules/`):
-  - `mt76_core.ko`
-  - `if_mt7925.ko`
-  - `ng_ubt_mtk.ko`
-  - `mt7925_bt_fw.ko`
-- Wi-Fi firmware images into `/boot/firmware/mediatek/mt7925/`:
-  - `WIFI_MT7925_PATCH_MCU_1_1_hdr.bin`
-  - `WIFI_RAM_CODE_MT7925_1_1.bin`
-
-### 3. Uninstall / Clean
-
-```sh
-sudo pkg delete -y mediatek-mt7925-kmod
-```
-
-If `/boot/firmware` or `/boot/modules` has stock files alongside custom modules, `pkg delete` cleanly removes only the files and empty subdirectories owned by `mediatek-mt7925-kmod`.
+To build the modules directly from source instead, see below.
 
 ---
 
 ## Standalone Source Build & Sanitizer Builds
 
-To build directly from the repository root without the ports framework:
+To build directly from the repository root:
 
 ```sh
 make -j$(sysctl -n hw.ncpu) SYSDIR=/usr/src/sys
@@ -253,8 +197,7 @@ Latest measured coverage:
 
 ### GitHub Actions Workflows
 
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml): runs Ubuntu `shellcheck`, Python syntax/loopback checks, `tests/check.sh`, 50,000-run libFuzzer check, plus FreeBSD VM matrix builds across `releng/15.1` (`GENERIC`, `GENERIC-KASAN`, `GENERIC-KMSAN`), `releng/15.2`, and `stable/15`, live `kldload`/`kldunload` 3x module smoke tests, `tests/check-adapter.sh`, and `portlint`/`stage`/`check-plist`/`stage-qa`/`package` checks.
-- [`.github/workflows/release.yml`](.github/workflows/release.yml): builds release artifacts and checksums on version tags.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml): runs Ubuntu `shellcheck`, Python syntax/loopback checks, `tests/check.sh`, 50,000-run libFuzzer check, plus FreeBSD VM matrix builds across `releng/15.1` (`GENERIC`, `GENERIC-KASAN`, `GENERIC-KMSAN`), `releng/15.2`, and `stable/15`, live `kldload`/`kldunload` 3x module smoke tests, `tests/check-adapter.sh`.
 
 ---
 
@@ -280,7 +223,7 @@ All physical tests ran on `FreeBSD 15.1-RELEASE-p7 amd64` inside QEMU (`10 GiB` 
 
 ## Sources, Firmware & Licensing
 
-- **Kernel driver code:** BSD-2-Clause / ISC (FreeBSD `mt76`/`mt7925` tree, `bt/` adapter & engine, `ports/` packaging).
+- **Kernel driver code:** BSD-2-Clause / ISC (FreeBSD `mt76`/`mt7925` tree, `bt/` adapter & engine).
 - **Bluetooth protocol references:** Linux [`btmtk.c`](https://github.com/torvalds/linux/blob/master/drivers/bluetooth/btmtk.c) and MT7925 register sequence documented in [`WTLMtkBluetooth`](https://github.com/watchthelight-labs/WTLMtkBluetooth).
 - **Bundled `_1_1` firmware binaries:** Redistribution governed by [`firmware/LICENCE.mediatek`](firmware/LICENCE.mediatek):
 

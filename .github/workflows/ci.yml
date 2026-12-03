@@ -60,19 +60,15 @@ jobs:
             -Ibt bt/mt7925.c tests/fuzz_mt7925.c -o .test/fuzz_mt7925
           .test/fuzz_mt7925 -runs=50000
 
-      - name: Validate FreeBSD port & firmware files
+      - name: Validate firmware files
         run: |
-          test -f ports/net/mediatek-mt7925-kmod/Makefile
-          test -f ports/net/mediatek-mt7925-kmod/distinfo
-          test -f ports/net/mediatek-mt7925-kmod/pkg-descr
-          test -f ports/net/mediatek-mt7925-kmod/files/pkg-message.in
           test -f firmware/BT_RAM_CODE_MT7925_1_1_hdr.bin
           test -f firmware/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin
           test -f firmware/WIFI_RAM_CODE_MT7925_1_1.bin
           test -f firmware/LICENCE.mediatek
 
-  freebsd-build-and-port:
-    name: FreeBSD 15.1 / 15.2 / stable/15, KASAN/KMSAN & Port QA
+  freebsd-build:
+    name: FreeBSD 15.1 / 15.2 / stable/15, KASAN/KMSAN
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -89,7 +85,7 @@ jobs:
           mem: 4096
           cpu: 4
           prepare: |
-            pkg install -y git portlint
+            pkg install -y git
             if [ ! -f /usr/src/sys/conf/kmod.mk ]; then
               rm -rf /usr/src
               git clone --depth=1 --filter=blob:none --sparse \
@@ -107,23 +103,10 @@ jobs:
               --branch stable/15 https://git.FreeBSD.org/src.git /tmp/src-stable15
             git -C /tmp/src-stable15 sparse-checkout set --no-cone \
               /sys /share/mk
-            if [ ! -f /usr/ports/Mk/bsd.port.mk ]; then
-              rm -rf /usr/ports
-              git clone --depth=1 --filter=blob:none --sparse \
-                https://git.FreeBSD.org/ports.git /usr/ports
-              git -C /usr/ports sparse-checkout set --no-cone \
-                /Mk /Templates /Keywords /GIDs /UIDs /ports-mgmt/portlint
-            else
-              git -C /usr/ports sparse-checkout add /ports-mgmt/portlint
-            fi
-            sed '1s|^#!.*|#!/usr/local/bin/perl|' \
-              /usr/ports/ports-mgmt/portlint/src/portlint.pl > /usr/local/bin/portlint
-            chmod 0755 /usr/local/bin/portlint
           run: |
             set -eu
             REPO_DIR=$(pwd)
             git config --global --add safe.directory "$REPO_DIR"
-            git config --global --add safe.directory /usr/ports
             uname -a
 
             echo "=== 1. Run FreeBSD unit tests & 100% coverage checks ==="
@@ -190,60 +173,3 @@ jobs:
                 exit 1
               fi
             fi
-
-            echo "=== 8. Port lint, stage, check-plist, stage-qa & package (15.1) ==="
-            rm -rf /usr/ports/net/mediatek-mt7925-kmod
-            mkdir -p /usr/ports/net/mediatek-mt7925-kmod
-            cp -R ports/net/mediatek-mt7925-kmod/* /usr/ports/net/mediatek-mt7925-kmod/
-            git -C /usr/ports add --sparse net/mediatek-mt7925-kmod
-            DEVELOPER=yes portlint -AC /usr/ports/net/mediatek-mt7925-kmod
-
-            cd /usr/ports/net/mediatek-mt7925-kmod
-            DISTFILE=$(make -V DISTFILES | cut -d: -f1)
-            WRKDIR_BASE=$(make -V WRKSRC:T)
-            mkdir -p /usr/ports/distfiles /usr/ports/packages
-            git -C "$REPO_DIR" archive --format=tar.gz \
-              --prefix="${WRKDIR_BASE}/" \
-              -o "/usr/ports/distfiles/${DISTFILE}" HEAD
-
-            make NO_CHECKSUM=yes DEVELOPER=yes clean stage check-plist stage-qa package
-            PKG_FILE=$(find /usr/ports/net/mediatek-mt7925-kmod/work /usr/ports/packages -name "*.pkg" 2>/dev/null | head -n 1)
-            test -n "$PKG_FILE" && test -f "$PKG_FILE"
-            pkg info -F "$PKG_FILE"
-            pkg info -lF "$PKG_FILE"
-            for expected in \
-              /boot/modules/mt76_core.ko \
-              /boot/modules/if_mt7925.ko \
-              /boot/modules/ng_ubt_mtk.ko \
-              /boot/modules/mt7925_bt_fw.ko \
-              /boot/firmware/mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin \
-              /boot/firmware/mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin; do
-              pkg info -lF "$PKG_FILE" | grep -q "$expected"
-            done
-
-            pkg add -f "$PKG_FILE"
-            kldload /boot/modules/mt76_core.ko
-            kldload /boot/modules/if_mt7925.ko
-            kldload /boot/modules/mt7925_bt_fw.ko
-            kldload /boot/modules/ng_ubt_mtk.ko
-            kldstat -v | grep -q "if_mt7925"
-            kldstat -v | grep -q "ng_ubt_mtk"
-            kldunload ng_ubt_mtk
-            kldunload mt7925_bt_fw
-            kldunload if_mt7925
-            kldunload mt76_core
-            pkg delete -y mediatek-mt7925-kmod
-
-            mkdir -p "$REPO_DIR/ci-artifacts"
-            cp "$PKG_FILE" "$REPO_DIR/ci-artifacts/"
-            ls -la "$REPO_DIR/ci-artifacts/"
-
-            echo "=== 9. Port build & stage-qa against releng/15.2 (SRC_BASE=/tmp/src-15.2) ==="
-            make NO_CHECKSUM=yes DEVELOPER=yes SRC_BASE=/tmp/src-15.2 clean stage check-plist stage-qa
-
-      - name: Upload CI FreeBSD package artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: mediatek-mt7925-kmod-ci-pkg
-          path: ci-artifacts/*.pkg
-          retention-days: 14
