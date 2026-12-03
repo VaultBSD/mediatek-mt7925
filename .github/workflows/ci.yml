@@ -22,7 +22,7 @@ jobs:
       - name: Install lint and compiler tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang llvm python3 shellcheck
+          sudo apt-get install -y --no-install-recommends clang libclang-rt-dev llvm python3 shellcheck
 
       - name: ShellCheck scripts
         run: shellcheck tests/check.sh tests/check-adapter.sh
