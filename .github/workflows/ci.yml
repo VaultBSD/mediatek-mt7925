@@ -21,8 +21,19 @@ jobs:
 
       - name: Install lint and compiler tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-rt-dev llvm python3 shellcheck
+          if ! command -v clang >/dev/null 2>&1 || \
+             ! command -v llvm-profdata >/dev/null 2>&1 || \
+             ! command -v llvm-cov >/dev/null 2>&1 || \
+             ! command -v python3 >/dev/null 2>&1 || \
+             ! command -v shellcheck >/dev/null 2>&1 || \
+             ! printf 'int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long s){(void)d;(void)s;return 0;}\n' | clang -x c -fsanitize=fuzzer,address,undefined -fprofile-instr-generate -fcoverage-mapping - -o /tmp/fuzz_cov_probe >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang libclang-rt-dev llvm python3 shellcheck
+          fi
+          rm -f /tmp/fuzz_cov_probe
+          clang --version
+          llvm-cov --version
+          shellcheck --version
 
       - name: ShellCheck scripts
         run: shellcheck tests/check.sh tests/check-adapter.sh
@@ -70,6 +81,7 @@ jobs:
   freebsd-build:
     name: FreeBSD 15.1 / 15.2 / stable/15, KASAN/KMSAN
     runs-on: [self-hosted, linux, podman]
+    timeout-minutes: 180
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -89,8 +101,10 @@ jobs:
           usesh: true
           mem: 4096
           cpu: 4
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: mediatek-mt7925-freebsd-15.1-v1
           prepare: |
-            pkg install -y git
+            command -v git >/dev/null 2>&1 || pkg install -y git
             if [ ! -f /usr/src/sys/conf/kmod.mk ]; then
               rm -rf /usr/src
               git clone --depth=1 --filter=blob:none --sparse \
@@ -98,16 +112,20 @@ jobs:
               git -C /usr/src sparse-checkout set --no-cone \
                 /sys /share/mk /Makefile /Makefile.inc1
             fi
-            rm -rf /tmp/src-15.2
-            git clone --depth=1 --filter=blob:none --sparse \
-              --branch releng/15.2 https://git.FreeBSD.org/src.git /tmp/src-15.2
-            git -C /tmp/src-15.2 sparse-checkout set --no-cone \
-              /sys /share/mk
-            rm -rf /tmp/src-stable15
-            git clone --depth=1 --filter=blob:none --sparse \
-              --branch stable/15 https://git.FreeBSD.org/src.git /tmp/src-stable15
-            git -C /tmp/src-stable15 sparse-checkout set --no-cone \
-              /sys /share/mk
+            if [ ! -f /usr/src-15.2/sys/conf/kmod.mk ]; then
+              rm -rf /usr/src-15.2
+              git clone --depth=1 --filter=blob:none --sparse \
+                --branch releng/15.2 https://git.FreeBSD.org/src.git /usr/src-15.2
+              git -C /usr/src-15.2 sparse-checkout set --no-cone \
+                /sys /share/mk
+            fi
+            if [ ! -f /usr/src-stable15/sys/conf/kmod.mk ]; then
+              rm -rf /usr/src-stable15
+              git clone --depth=1 --filter=blob:none --sparse \
+                --branch stable/15 https://git.FreeBSD.org/src.git /usr/src-stable15
+              git -C /usr/src-stable15 sparse-checkout set --no-cone \
+                /sys /share/mk
+            fi
           run: |
             set -eu
             REPO_DIR=$(pwd)
@@ -144,11 +162,11 @@ jobs:
 
             echo "=== 5. Build releng/15.2 compatibility check ==="
             make clean
-            make -j4 -m /tmp/src-15.2/share/mk SYSDIR=/tmp/src-15.2/sys
+            make -j4 -m /usr/src-15.2/share/mk SYSDIR=/usr/src-15.2/sys
 
             echo "=== 6. Build stable/15 compatibility check ==="
             make clean
-            make -j4 -m /tmp/src-stable15/share/mk SYSDIR=/tmp/src-stable15/sys
+            make -j4 -m /usr/src-stable15/share/mk SYSDIR=/usr/src-stable15/sys
 
             echo "=== 7. Rebuild releng/15.1 and run 3x kldload/kldunload smoke test ==="
             make clean
