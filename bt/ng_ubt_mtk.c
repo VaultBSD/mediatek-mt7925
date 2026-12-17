@@ -87,6 +87,8 @@ mtk_probe(device_t dev)
 
 struct mtk_softc {
     struct ubt_softc sc_ubt;
+    /* Reserve slack so extended ubt_driver subclasses cannot overlap mtk fields. */
+    uint8_t sc_ubt_pad[128];
     struct usb_device *sc_udev;
     uint8_t sc_iface;
 };
@@ -149,6 +151,11 @@ mtk_attach(device_t dev)
 
     sc->sc_udev = NULL;
     sc->sc_iface = 0;
+    if (ubt_driver.size > offsetof(struct mtk_softc, sc_udev)) {
+        device_printf(dev, "ubt_driver softc too large (%zu > %zu)\n",
+            ubt_driver.size, offsetof(struct mtk_softc, sc_udev));
+        return ENXIO;
+    }
     fw = firmware_get("mt7925_bt");
     if (fw == NULL) {
         device_printf(dev, "load mt7925_bt_fw.ko before ng_ubt_mtk.ko\n");
