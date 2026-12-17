@@ -201,6 +201,9 @@ int main(void)
         CHECK(actual == (i == 0 ? 3 : 0));
     }
 
+    ubt_driver.size = sizeof(struct mtk_softc);
+    CHECK(mtk_attach(NULL) == ENXIO && starts == 0 && stops == 0 && releases == 0);
+    ubt_driver.size = sizeof(struct ubt_softc);
     CHECK(mtk_attach(NULL) == ENOENT && starts == 0 && stops == 0 && releases == 0);
     available = &firmware;
     setup_error = USB_ERR_NOMEM;
